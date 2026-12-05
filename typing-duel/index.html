@@ -47,6 +47,9 @@ const ctx = cv.getContext('2d');
 const buf = document.createElement('canvas'); buf.width = W; buf.height = H;
 const g = buf.getContext('2d');
 let S = 3;
+// 화풍: 먹선(흑백 카툰) 기본, F2로 월하(픽셀 달밤) 전환
+let INK = true;
+try { INK = localStorage.getItem('typingDuelStyle') !== 'moon'; } catch (e) {}
 function resize() {
   S = Math.max(1, Math.min(Math.floor(window.innerWidth / W), Math.floor(window.innerHeight / H)));
   if (S < 2) S = Math.max(1, Math.min(window.innerWidth / W, window.innerHeight / H));
@@ -65,7 +68,10 @@ const pick = arr => arr[rndi(0, arr.length - 1)];
 function text(str, x, y, size = 8, color = '#e8e2d0', align = 'left', shadow = '#000') {
   ctx.font = `bold ${Math.round(size * S)}px ${FONT}`;
   ctx.textAlign = align; ctx.textBaseline = 'top';
-  if (shadow) { ctx.fillStyle = shadow; ctx.fillText(str, Math.round((x + 0.6) * S), Math.round((y + 0.6) * S)); }
+  if (shadow && INK) {   // 먹선 화풍: 만화 식자처럼 굵은 검은 외곽선
+    ctx.lineJoin = 'round'; ctx.lineWidth = Math.max(2, size * S * 0.26); ctx.strokeStyle = '#0b0b0b';
+    ctx.strokeText(str, Math.round(x * S), Math.round(y * S));
+  } else if (shadow) { ctx.fillStyle = shadow; ctx.fillText(str, Math.round((x + 0.6) * S), Math.round((y + 0.6) * S)); }
   ctx.fillStyle = color; ctx.fillText(str, Math.round(x * S), Math.round(y * S));
 }
 
@@ -462,6 +468,166 @@ function makeBg(i) {
   return (bgCache[i] = c);
 }
 
+
+// ---------------------------------------------------------------- 먹선 화풍 (흑백 카툰 렌더링)
+const INK_K = '#0b0b0b', INK_W = '#f3f1ea';
+const lum = h => { const n = parseInt(h.slice(1), 16); return (((n >> 16) & 255) * 0.3 + ((n >> 8) & 255) * 0.59 + (n & 255) * 0.11) / 255; };
+const inkCache = {};
+function makeInkBg() {
+  const key = cv.width + 'x' + cv.height; if (inkCache[key]) return inkCache[key];
+  const c = document.createElement('canvas'); c.width = cv.width; c.height = cv.height;
+  const b = c.getContext('2d');
+  let seed = 4242; const R = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+  b.fillStyle = INK_W; b.fillRect(0, 0, c.width, c.height);
+  b.fillStyle = 'rgba(0,0,0,0.05)';
+  for (let i = 0; i < 2500; i++) b.fillRect(R() * c.width, R() * c.height, S * 0.5, S * 0.5);
+  b.strokeStyle = INK_K; b.fillStyle = INK_K; b.lineCap = 'butt';
+  const blob = (x, y, r) => {
+    b.beginPath(); b.arc(x * S, y * S, r * S, 0, 7); b.fill();
+    for (let i = 0; i < 5; i++) { const a = R() * 7, d = r * (1 + R() * 2.2); b.beginPath(); b.arc((x + Math.cos(a) * d) * S, (y + Math.sin(a) * d) * S, r * R() * 0.45 * S, 0, 7); b.fill(); }
+  };
+  // 붓으로 그은 듯 굵기가 들쭉날쭉한 선
+  const brush = (x0, y0, x1, y1, w) => {
+    const n = Math.max(2, Math.ceil(Math.hypot(x1 - x0, y1 - y0) / 1.5)), ph = R() * 7; let px0 = x0, py0 = y0;
+    for (let i = 1; i <= n; i++) {
+      const t = i / n, x = x0 + (x1 - x0) * t + (R() - 0.5) * 0.5, y = y0 + (y1 - y0) * t + (R() - 0.5) * 0.5;
+      b.lineWidth = Math.max(0.5, w * (0.8 + 0.35 * Math.sin(i * 0.23 + ph) + 0.15 * R())) * S;
+      if (R() > 0.012) { b.beginPath(); b.moveTo(px0 * S, py0 * S); b.lineTo(x * S, y * S); b.stroke(); }
+      if (R() < 0.035) blob(x, y, w * (0.5 + R()));
+      px0 = x; py0 = y;
+    }
+  };
+  // 위에서 내려다본 바닥 타일 (원근)
+  const VX = W / 2, VY = -320;
+  const ys = []; for (let k = 0; k < 8; k++) ys.push(-6 + k * 24 + k * k * 1.6);
+  for (const y of ys) brush(-10, y + (R() - 0.5) * 2, W + 10, y + (R() - 0.5) * 2, 1.0 + y / H * 1.6);
+  for (let xb = -150; xb <= W + 150; xb += 66) {
+    const xt = VX + (xb - VX) * ((-10 - VY) / (H + 10 - VY));
+    brush(xt, -10, xb, H + 10, 1.4);
+    for (const y of ys) if (R() < 0.6) { const k = (y - VY) / (H + 10 - VY); blob(VX + (xb - VX) * k, y, 0.9 + R() * 0.9); }
+  }
+  // 금
+  for (let i = 0; i < 26; i++) {
+    let x = R() * W, y = R() * H, a = R() * 7; const n = 5 + Math.floor(R() * 10), w = 0.3 + R() * 0.5;
+    for (let j = 0; j < n; j++) {
+      const nx = x + Math.cos(a) * (2 + R() * 6), ny = y + Math.sin(a) * (2 + R() * 6);
+      b.lineWidth = w * S * (1 - j / n * 0.6); b.beginPath(); b.moveTo(x * S, y * S); b.lineTo(nx * S, ny * S); b.stroke();
+      if (R() < 0.25) { const ba = a + (R() - 0.5) * 2.4; b.beginPath(); b.moveTo(nx * S, ny * S); b.lineTo((nx + Math.cos(ba) * 5) * S, (ny + Math.sin(ba) * 5) * S); b.stroke(); }
+      x = nx; y = ny; a += (R() - 0.5) * 1.2;
+    }
+  }
+  // 먹 튄 자국
+  for (let i = 0; i < 9; i++) {
+    const x = R() * W, y = R() * H, r = 0.6 + R() * 2.2;
+    blob(x, y, r);
+    for (let j = 0; j < 14; j++) { const a = R() * 7, d = r * 2 + R() * 14; b.beginPath(); b.arc((x + Math.cos(a) * d) * S, (y + Math.sin(a) * d * 0.6) * S, (0.2 + R() * 0.6) * S, 0, 7); b.fill(); }
+  }
+  // 비네트
+  const gr = b.createRadialGradient(c.width / 2, c.height / 2, c.height * 0.35, c.width / 2, c.height / 2, c.width * 0.62);
+  gr.addColorStop(0, 'rgba(0,0,0,0)'); gr.addColorStop(1, 'rgba(0,0,0,0.42)');
+  b.fillStyle = gr; b.fillRect(0, 0, c.width, c.height);
+  return (inkCache[key] = c);
+}
+// 맞은 자리에 남는 먹 자국
+let decals = [];
+function inkBlob(x, y, r, seed, col = INK_K) {
+  let s0 = seed; const R = () => ((s0 = (s0 * 9301 + 49297) % 233280) / 233280);
+  ctx.fillStyle = col;
+  ctx.beginPath(); ctx.ellipse(x * S, y * S, r * S, r * 0.42 * S, 0, 0, 7); ctx.fill();
+  for (let i = 0; i < 9; i++) {
+    const a = R() * 7, d = r * (0.8 + R() * 1.8);
+    ctx.beginPath(); ctx.ellipse((x + Math.cos(a) * d) * S, (y + Math.sin(a) * d * 0.4) * S, r * (0.1 + R() * 0.3) * S, r * (0.05 + R() * 0.15) * S, 0, 0, 7); ctx.fill();
+  }
+}
+function drawInkFighter(f) {
+  const d = f.dir, X = f.x, Y = GROUND - f.y;
+  const hurt = f.flash > 0 && f.flash % 4 < 2;
+  const K = hurt ? INK_W : INK_K, Wt = hurt ? INK_K : INK_W;
+  const isP = f.pal === PLAYER_PAL, accent = isP ? '#2f7bff' : '#d01c24';
+  const whiteHair = isP || lum(f.pal.hair) > 0.55;
+  const T = (x, y) => [(X + x * d) * S, (Y + y) * S];
+  const path = pts => { ctx.beginPath(); pts.forEach((q, i) => { const [a, b] = T(q[0], q[1]); i ? ctx.lineTo(a, b) : ctx.moveTo(a, b); }); };
+  const stroke = (pts, w, col) => { ctx.strokeStyle = col; ctx.lineWidth = w * S; path(pts); ctx.stroke(); };
+  const fill = (pts, col) => { ctx.fillStyle = col; path(pts); ctx.closePath(); ctx.fill(); };
+  ctx.save(); ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+  ctx.fillStyle = 'rgba(11,11,11,0.85)'; ctx.beginPath(); ctx.ellipse(X * S, (Y + 0.6) * S, 12 * S, 2 * S, 0, 0, 7); ctx.fill();
+  if (f.state === 'dead') {
+    ctx.fillStyle = INK_K; ctx.beginPath(); ctx.ellipse((X - 2 * d) * S, (Y - 2.5) * S, 13 * S, 3 * S, 0, 0, 7); ctx.fill();
+    ctx.beginPath(); ctx.arc((X - 16 * d) * S, (Y - 3) * S, 3.2 * S, 0, 7); ctx.fill();
+    if (whiteHair) { ctx.fillStyle = INK_W; ctx.beginPath(); ctx.arc((X - 17.5 * d) * S, (Y - 3.5) * S, 2 * S, 0, 7); ctx.fill(); }
+    stroke([[8, -1], [30, -2]], 2.2, INK_K); stroke([[9, -1], [29, -2]], 0.9, INK_W);
+    ctx.restore(); return;
+  }
+  const p = pose(f), cr = p.cr, ln = p.lean;
+  const wv = Math.sin(frame * 0.18 + X * 0.1) * 1.5, mv = f.state === 'windup' || f.state === 'active' ? 3 : 0;
+  const nx = ln * 0.9, ny = -22 + cr;
+  // 뒤로 날리는 망토 (뾰족한 끝)
+  fill([[nx - 1, ny], [nx - 8, ny + 2 + wv], [nx - 15 - mv, ny - 1 + wv], [nx - 11 - mv, ny + 3], [nx - 18 - mv, ny + 4 - wv], [nx - 12, ny + 6],
+    [nx - 16 - mv, ny + 10 - wv], [nx - 8, ny + 8], [nx - 4, ny + 13], [nx + 1, ny + 6]], K);
+  stroke([[nx - 2, ny + 1.5], [nx - 9, ny + 3 + wv], [nx - 14 - mv, ny + 0.5 + wv]], 0.6, accent);
+  stroke([[0, -11 + cr], [-p.sp * 0.7, -5 + cr * 0.5], [-p.sp, 0]], 3, K);
+  stroke([[1, -11 + cr], [p.sp * 0.6, -5 + cr * 0.5], [p.sp + 1, 0]], 3, K);
+  fill([[-4, -12 + cr], [4, -12 + cr], [p.sp * 0.8 + 2, -3], [-p.sp * 0.8 - 2, -3]], K);
+  fill([[-4, -11 + cr], [4, -11 + cr], [3.5 + ln, -23 + cr], [-3.5 + ln, -23 + cr]], K);
+  const hx = ln * 1.2, hy = -27 + cr;
+  ctx.fillStyle = K; ctx.beginPath(); ctx.arc(...T(hx, hy), 3.4 * S, 0, 7); ctx.fill();
+  // 머리칼: 뒤·위로 뻗친 가시
+  const spikes = [[200, 7], [222, 8.5], [245, 7.5], [266, 6.5], [288, 5], [176, 5.5]];
+  for (const [deg, len] of spikes) {
+    const a = deg * Math.PI / 180, a1 = a - 0.32, a2 = a + 0.32, l = len + (deg < 230 ? wv * 0.5 : 0);
+    const pts = [[hx + Math.cos(a1) * 2.6, hy + Math.sin(a1) * 2.6], [hx + Math.cos(a) * l, hy + Math.sin(a) * l], [hx + Math.cos(a2) * 2.6, hy + Math.sin(a2) * 2.6]];
+    fill(pts, whiteHair ? Wt : K);
+    if (whiteHair) stroke([...pts, pts[0]], 0.4, K);
+  }
+  stroke([[hx - 3, hy], [hx - 8, hy - 1 + wv], [hx - 12 - mv, hy + 1 + wv]], 0.7, accent);
+  stroke([[hx + 1.2, hy - 0.3], [hx + 2.6, hy - 0.6]], 0.6, Wt);
+  const hand = [p.hx, p.hy];
+  stroke([[1 + ln, -21 + cr], hand], 2.4, K);
+  const a = p.ang * Math.PI / 180, ux = Math.cos(a), uy = Math.sin(a);
+  stroke([[hand[0] - ux * 3, hand[1] - uy * 3], [hand[0] + ux * 3, hand[1] + uy * 3]], 2.6, K);
+  let blade = Wt;
+  if (f.state === 'windup' && f.atk.heavy && frame % 4 < 2) blade = '#ff5a4a';
+  if (f.atk.issen && (f.state === 'windup' || f.state === 'active')) blade = frame % 6 < 3 ? '#ffd84a' : Wt;
+  stroke([[hand[0] + ux * 4, hand[1] + uy * 4], [hand[0] + ux * 25, hand[1] + uy * 25]], 2.4, K);
+  stroke([[hand[0] + ux * 4.6, hand[1] + uy * 4.6], [hand[0] + ux * 24, hand[1] + uy * 24]], 1, blade);
+  if (f.state === 'active') {
+    if (f.atk.thrust) {
+      for (let i = 0; i < 4; i++) stroke([[hand[0] - 4 - i * 5, hand[1] - 3 + i * 2], [hand[0] - 12 - i * 6, hand[1] - 3 + i * 2]], 0.8, K);
+    } else {
+      // 먹 붓질 같은 초승달 궤적
+      const r = 21, n = 14;
+      for (let i = 1; i <= n; i++) {
+        const t0 = (i - 1) / n, t1 = i / n, g0 = a - 1.9 * (1 - t0), g1 = a - 1.9 * (1 - t1);
+        stroke([[hand[0] + Math.cos(g0) * r, hand[1] + Math.sin(g0) * r], [hand[0] + Math.cos(g1) * r, hand[1] + Math.sin(g1) * r]], 0.4 + 3.6 * t1, K);
+      }
+    }
+    if (f.atk.issen) for (let i = 0; i < 5; i++) stroke([[-8 - i * 9, -20 + (i % 2) * 4], [-14 - i * 11, -20 + (i % 2) * 4]], 1.4 - i * 0.2, K);
+  }
+  ctx.restore();
+}
+function inkParticleCol(c) { return /^#ff[0-6]/i.test(c) ? '#b3141b' : INK_K; }
+function drawInkHud() {
+  const slant = (x, y, w, h, sl, col) => { ctx.fillStyle = col; ctx.beginPath(); ctx.moveTo((x + sl) * S, y * S); ctx.lineTo((x + w) * S, y * S); ctx.lineTo((x + w - sl) * S, (y + h) * S); ctx.lineTo(x * S, (y + h) * S); ctx.closePath(); ctx.fill(); };
+  const brushBar = (x, y, w, v, rtl) => {   // 붓으로 그은 흰 체력 막대 (끝이 가늘어짐)
+    const len = w * clamp(v, 0, 1); if (len <= 0) return;
+    const x0 = rtl ? x + w : x, dir = rtl ? -1 : 1;
+    ctx.fillStyle = INK_W; ctx.beginPath();
+    ctx.moveTo(x0 * S, (y - 1.4) * S); ctx.lineTo((x0 + dir * len * 0.85) * S, (y - 1) * S); ctx.lineTo((x0 + dir * len) * S, y * S);
+    ctx.lineTo((x0 + dir * len * 0.85) * S, (y + 1) * S); ctx.lineTo(x0 * S, (y + 1.4) * S); ctx.closePath(); ctx.fill();
+  };
+  slant(6, 4, 156, 12, 0, INK_K); slant(150, 4, 18, 12, 5, INK_K);
+  brushBar(12, 10, 128, pl.hp / 100, false);
+  slant(W - 162, 4, 156, 12, 0, INK_K); slant(W - 168, 4, 18, 12, 5, INK_K);
+  brushBar(W - 140, 10, 128, cp.hp / 100, true);
+  ctx.fillStyle = 'rgba(243,241,234,0.25)'; ctx.fillRect(12 * S, 13.6 * S, 100 * S, 0.8 * S); ctx.fillRect((W - 112) * S, 13.6 * S, 100 * S, 0.8 * S);
+  ctx.fillStyle = pl.ki < 25 ? '#e67e22' : '#7fb8ff'; ctx.fillRect(12 * S, 13.6 * S, 100 * pl.ki / 100 * S, 0.8 * S);
+  ctx.fillStyle = cp.ki < 25 ? '#e67e22' : '#ff8a8a'; ctx.fillRect((W - 12 - 100 * cp.ki / 100) * S, 13.6 * S, 100 * cp.ki / 100 * S, 0.8 * S);
+  text(`${pl.hp}`, 146, 6.5, 5, INK_W, 'right', null); text(`${cp.hp}`, W - 146, 6.5, 5, INK_W, 'left', null);
+  slant(W / 2 - 22, 2, 44, 17, 4, INK_K);
+  text('◆'.repeat(wins[0]) + '◇'.repeat(2 - wins[0]), W / 2 - 30, 20, 5, INK_W, 'right');
+  text('◆'.repeat(wins[1]) + '◇'.repeat(2 - wins[1]), W / 2 + 30, 20, 5, INK_W, 'left');
+}
+
 // ---------------------------------------------------------------- 연출 상태
 let parts = [], popups = [], tparts = [], cfx = [], shatters = [], blades = [], events = [];
 let hitstop = 0, shake = 0, flashScreen = 0, slowmo = 0;
@@ -577,8 +743,10 @@ function playerCounter(v) {
 // 입력 결과 반영: 글자 이펙트, 연타, 기력
 function applyTyping(D, r, sen, ty) {
   const prev = ty.st, dk = r.keys - ty.keys;
+  // 한글 IME는 음절을 나눌 때('달'→'다'+'리') 값이 잠깐 짧아진다. 실제 백스페이스일 때만 '고침'으로 센다
+  const fixed = dk < 0 && (D.isPlayer ? consumeBackspace() : true);
   if (dk > 0) { D.stats.keys += dk; D.fig.lastKey = frame; if (D.isPlayer) SFX.key(); }
-  if (dk < 0) { penalty(D, KI_FIX); D.stats.fixes++; }
+  if (fixed) { penalty(D, KI_FIX); D.stats.fixes++; }
   let newBad = 0, newOk = 0, lastOk = -1;
   if (dk > 0) for (let ci = 0; ci < r.st.length; ci++) {
     const was = prev ? prev[ci] : 0;
@@ -592,8 +760,11 @@ function applyTyping(D, r, sen, ty) {
     if (p) popup(`${Math.floor(D.combo / 10) * 10}연타`, p.x, p.y - 9, D.isPlayer ? '#9fd8ff' : '#ff9a9a', 8, 45);
   }
   D.stats.maxCombo = Math.max(D.stats.maxCombo, D.combo);
-  Object.assign(ty, { st:r.st, keys:r.keys, acc:r.acc, prog:r.prog, cursor:r.cursor, done:r.done });
+  Object.assign(ty, { st:r.st, keys:dk < 0 && !fixed ? ty.keys : r.keys, acc:r.acc, prog:r.prog, cursor:r.cursor, done:r.done });
 }
+let backspaces = 0;
+inp.addEventListener('beforeinput', e => { if (e.inputType === 'deleteContentBackward') backspaces++; });
+function consumeBackspace() { const b = backspaces > 0; backspaces = 0; return b; }
 const cpOnPlayerRow = () => cp.sel >= 0 && cp.sel === pl.sel;
 function penalty(D, n) { D.ki = Math.max(0, D.ki - n); D.kiCd = 45; if (D.ki <= 0) D.needBreath = true; }
 function startBreath(D) {
@@ -740,6 +911,8 @@ function strike(att, def, dmg, kind, label, blocked = false) {
     def.hp = Math.max(0, def.hp - dmg); def.fig.flash = 14;
     att.stats.hits++; att.stats.dmg += dmg;
     popup('-' + dmg, def.fig.x + rnd(-6, 6), GROUND - 46, '#ff6b6b', 9);
+    const big = kind === 'long' || kind === 'counter';
+    decals.push({ x:def.fig.x + rnd(-8, 8) - def.fig.dir * 6, y:GROUND + rnd(-2, 4), r:big ? 7 : blocked ? 2.5 : 4.5, seed:rndi(1, 99999) });
   }
   if (blocked) { def.fig.set('block', 14); def.fig.kb = 1; spark(cx, cy, '#ffd27a', 12, 2.2); SFX.clash(); hitstop = Math.max(hitstop, 5); }
   else if (dmg > 0) {
@@ -825,7 +998,7 @@ function startRound() {
   pl.fig = new Fig(118, 1, PLAYER_PAL); cp.fig = new Fig(266, -1, opp.pal);
   cp.think = rndi(...opp.think) + 20;
   fillSlots();
-  ex = null; pending = null; events = []; parts = []; popups = []; tparts = []; cfx = []; shatters = []; blades = [];
+  ex = null; pending = null; events = []; parts = []; popups = []; decals = []; tparts = []; cfx = []; shatters = []; blades = [];
   phase = 'intro'; phaseT = 0; timer = ROUND_TIME * 60; roundWinner = -1;
   inp.disabled = false; setInput(''); lastValue = '';
 }
@@ -913,8 +1086,10 @@ const MENUS = { title:2, select:3 };
 window.addEventListener('keydown', e => {
   audio();
   const k = e.key;
+  if (k === 'F2') { e.preventDefault(); INK = !INK; try { localStorage.setItem('typingDuelStyle', INK ? 'ink' : 'moon'); } catch (er) {} return; }
   if (['Tab','ArrowUp','ArrowDown','ArrowLeft','ArrowRight','Home','End','PageUp','PageDown'].includes(k)) e.preventDefault();
   if (scene === 'fight') {
+    if (k === 'Backspace') backspaces++;
     if (k === 'Enter') e.preventDefault();
     if (k === 'Escape') { scene = 'select'; menuIdx = oppIdx; setInput(''); return; }
     if (phase === 'fight' && pl.state === 'type' && pl.sel < 0 && !inp.value) {
@@ -1095,6 +1270,13 @@ function drawBlades() {
   }
 }
 function panel(x, y, w, h, fill, stroke) {
+  if (INK && h > 8) {
+    const sl = Math.min(6, h * 0.25);
+    ctx.fillStyle = /^rgba\(5,6,14|^rgba\(10,10,20/.test(fill) ? 'rgba(11,11,11,0.96)' : /^rgba\(20,40,80/.test(fill) ? 'rgba(10,22,46,0.97)' : fill;
+    ctx.beginPath(); ctx.moveTo((x + sl) * S, y * S); ctx.lineTo((x + w) * S, y * S); ctx.lineTo((x + w - sl) * S, (y + h) * S); ctx.lineTo(x * S, (y + h) * S); ctx.closePath(); ctx.fill();
+    if (stroke) { ctx.strokeStyle = stroke; ctx.lineWidth = Math.max(1, 0.6 * S); ctx.stroke(); }
+    return;
+  }
   ctx.fillStyle = fill; ctx.fillRect(x * S, y * S, w * S, h * S);
   if (stroke) { ctx.strokeStyle = stroke; ctx.lineWidth = Math.max(1, 0.6 * S); ctx.strokeRect(x * S, y * S, w * S, h * S); }
 }
@@ -1126,7 +1308,7 @@ function drawExchange() {
   if (!ex) return;
   if (ex.def === pl) {
     if (ex.stage === 'defend') {
-      panel(60, 34, W - 120, 74, 'rgba(40,6,6,0.82)', '#ff6a5a');
+      panel(60, 34, W - 120, 74, 'rgba(34,6,6,0.96)', '#ff6a5a');
       text(`${cp.name}의 ${KIND_NAME[ex.kind]} 공격! (${POWER[ex.kind]})`, W / 2, 38, 6, '#ffb0a0', 'center');
       drawSentence(ex.wsen, W / 2, 50, 20, { stP:ex.dst, curP:ex.dst ? evaluateCursor(ex.dst) : 0, base:'#ffe9d0' });
       const bx = 92, bw = W - 184, by = 82, k = clamp(ex.t / BLOCK_F, 0, 1);
@@ -1135,7 +1317,7 @@ function drawExchange() {
       panel(bx + bw * k, by, bw * (1 - k), 5, ex.t <= PARRY_F ? '#ffd84a' : '#5dade2');
       text(ex.t <= PARRY_F ? '지금 치면 받아넘기기!' : '막기 (피해 25%)', W / 2, by + 8, 6, ex.t <= PARRY_F ? '#ffe066' : '#9fe8ff', 'center');
     } else {
-      panel(50, 34, W - 100, 74, 'rgba(50,40,6,0.85)', '#ffd84a');
+      panel(50, 34, W - 100, 74, 'rgba(40,32,6,0.96)', '#ffd84a');
       text('되치기! 성공하면 피해 2배', W / 2, 38, 6.5, '#ffe066', 'center');
       drawSentence(ex.csen, W / 2, 52, 16, { stP:pl.ctr.st, curP:pl.ctr.st ? pl.ctr.cursor : 0, base:'#ffe08a' });
       if (inp.value) text(inp.value, W / 2, 73, 6, '#ffeeb0', 'center');
@@ -1170,7 +1352,38 @@ function bar(x, y, w, h, v, col, back = '#1b1b24', rtl = false) {
   px(rtl ? x + w - ww : x, y, ww, h, col);
   px(rtl ? x + w - ww : x, y, ww, 1, 'rgba(255,255,255,0.35)');
 }
+function renderInk(sx, sy) {
+  ctx.fillStyle = '#000'; ctx.fillRect(0, 0, cv.width, cv.height);
+  ctx.save(); ctx.translate(Math.round(sx * S), Math.round(sy * S));
+  ctx.drawImage(makeInkBg(), 0, 0);
+  if (scene === 'fight' || scene === 'result') {
+    for (const dc of decals) inkBlob(dc.x, dc.y, dc.r, dc.seed);
+    for (const f of [pl.fig, cp.fig].sort((a, b) => (a.state === 'dead') - (b.state === 'dead'))) drawInkFighter(f);
+    for (const p of parts) { ctx.fillStyle = inkParticleCol(p.col); ctx.beginPath(); ctx.arc(p.x * S, p.y * S, (p.life > 14 ? 1.2 : 0.7) * S, 0, 7); ctx.fill(); }
+  }
+  if (scene === 'card') drawInkFighter(new Fig(W / 2, -1, opp.pal));
+  ctx.fillStyle = 'rgba(11,11,11,0.55)';
+  for (const p of petals) ctx.fillRect(p.x * S, p.y * S, 1.4 * S, 0.7 * S);
+  ctx.restore();
+  if (scene !== 'fight') { ctx.fillStyle = 'rgba(243,241,234,0.35)'; ctx.fillRect(0, 0, cv.width, cv.height); }
+  if (scene === 'fight') drawInkHud();
+}
 function render() {
+  if (INK) {
+    const sx = shake ? rnd(-shake, shake) : 0, sy = shake ? rnd(-shake, shake) : 0;
+    renderInk(sx, sy);
+    ctx.save(); ctx.translate(Math.round(sx * S * 0.6), Math.round(sy * S * 0.6));
+    if (scene === 'title') drawTitle();
+    else if (scene === 'select') drawSelect();
+    else if (scene === 'card') drawCard();
+    else if (scene === 'fight') drawFight();
+    else if (scene === 'result') drawResult();
+    ctx.restore();
+    if (flashScreen > 3) {   // 임팩트 프레임: 화면 반전
+      ctx.save(); ctx.globalCompositeOperation = 'difference'; ctx.fillStyle = '#ffffff'; ctx.fillRect(0, 0, cv.width, cv.height); ctx.restore();
+    }
+    return;
+  }
   const sky = scene === 'fight' || scene === 'card' || scene === 'result' ? opp.sky : scene === 'select' ? OPPONENTS[menuIdx].sky : 6;
   g.drawImage(makeBg(sky), 0, 0);
   if (scene === 'fight' || scene === 'result') {
@@ -1241,7 +1454,7 @@ function drawTitle() {
     text((sel ? '▶ ' : '   ') + m, W / 2 - 52, 106 + i * 18, 10, sel ? '#ffd84a' : '#a8a290');
   });
   text('↑↓ 선택 · Enter 확인 (또는 1 / 2)', W / 2, H - 30, 6.5, '#7f7a6a', 'center');
-  text('PC 키보드 전용 · 한/영 입력 상태를 맞춰 주세요', W / 2, H - 18, 6, '#6f6a5a', 'center');
+  text(`PC 키보드 전용 · 한/영 입력 상태를 맞춰 주세요 · F2 화풍: ${INK ? '먹선' : '월하'}`, W / 2, H - 18, 6, '#6f6a5a', 'center');
 }
 function drawSelect() {
   text(`상대 고르기 · ${lang === 'ko' ? '한글' : 'English'}`, W / 2, 20, 11, '#f4efd8', 'center');
