@@ -1,0 +1,1303 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="theme-color" content="#07070d">
+<title>타자 검객 대전</title>
+<style>
+  :root { --bg:#07070d; --fg:#e8e2d0; }
+  html,body { margin:0; height:100%; background:var(--bg); color:var(--fg); overflow:hidden;
+    -webkit-user-select:none; user-select:none;
+    font-family:"Galmuri11","NeoDunggeunmo","DungGeunMo","Malgun Gothic","Apple SD Gothic Neo",sans-serif; }
+  #wrap { position:fixed; inset:0; display:flex; align-items:center; justify-content:center; }
+  canvas { image-rendering:pixelated; image-rendering:crisp-edges; display:block; }
+  /* 숨겨진 입력창: 한글 IME 조합을 받기 위해 실제 input에 포커스를 둔다 */
+  #ime { position:fixed; left:50%; bottom:8px; width:240px; height:24px; margin-left:-120px;
+    opacity:0; border:0; padding:0; outline:none; background:transparent; color:transparent;
+    caret-color:transparent; font-size:16px; pointer-events:none; }
+</style>
+</head>
+<body>
+<div id="wrap"><canvas id="screen"></canvas></div>
+<input id="ime" type="text" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false">
+<script>
+'use strict';
+// ================================================================
+//  타자 검객 대전 — 월하검객 세계의 1:1 타자 대결 (프로토타입 v0.1)
+//  기획: typing-duel/DESIGN.md
+// ================================================================
+const W = 384, H = 216, GROUND = 194;
+const ROUND_TIME = 90;          // 초
+const PARRY_F = 36;             // 0.6초 이내 막기 단어 완성 → 받아넘기기
+const BLOCK_F = 90;             // 1.5초 이내 → 막기(피해 25%)
+const COUNTER_F = 270;          // 되치기 문장 제한 시간 4.5초
+const CLASH_F = 12;             // 같은 문장 0.2초 이내 동시 완성 → 칼 부딪힘
+const KI_TYPO = 6, KI_FIX = 3, BREATH_F = 60;
+const POWER = { short:10, mid:20, long:40 };
+const KINDS = ['short', 'mid', 'long'];
+const KIND_NAME = { short:'짧은 문장', mid:'중간 문장', long:'긴 문장', counter:'되치기' };
+const KIND_COL = { short:'#8fe3ff', mid:'#ffd27a', long:'#ff9a6b', counter:'#ffe066' };
+const ROW_Y0 = 31, ROW_H = 31;
+const FONT = '"Galmuri11","NeoDunggeunmo","Malgun Gothic","Apple SD Gothic Neo","Noto Sans CJK KR","Noto Sans KR",sans-serif';
+
+// ---------------------------------------------------------------- 화면
+const cv = document.getElementById('screen');
+const ctx = cv.getContext('2d');
+const buf = document.createElement('canvas'); buf.width = W; buf.height = H;
+const g = buf.getContext('2d');
+let S = 3;
+function resize() {
+  S = Math.max(1, Math.min(Math.floor(window.innerWidth / W), Math.floor(window.innerHeight / H)));
+  if (S < 2) S = Math.max(1, Math.min(window.innerWidth / W, window.innerHeight / H));
+  cv.width = Math.round(W * S); cv.height = Math.round(H * S);
+  ctx.imageSmoothingEnabled = false;
+  layCache.clear();
+}
+window.addEventListener('resize', resize);
+
+const rnd = (a, b) => a + Math.random() * (b - a);
+const rndi = (a, b) => Math.floor(rnd(a, b + 1));
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+const pick = arr => arr[rndi(0, arr.length - 1)];
+
+// 고해상도 텍스트(한글 가독성) — 좌표는 저해상도 기준
+function text(str, x, y, size = 8, color = '#e8e2d0', align = 'left', shadow = '#000') {
+  ctx.font = `bold ${Math.round(size * S)}px ${FONT}`;
+  ctx.textAlign = align; ctx.textBaseline = 'top';
+  if (shadow) { ctx.fillStyle = shadow; ctx.fillText(str, Math.round((x + 0.6) * S), Math.round((y + 0.6) * S)); }
+  ctx.fillStyle = color; ctx.fillText(str, Math.round(x * S), Math.round(y * S));
+}
+
+// ---------------------------------------------------------------- 사운드 (WebAudio)
+let AC = null;
+function audio() { if (!AC) { try { AC = new (window.AudioContext || window.webkitAudioContext)(); } catch (e) {} } if (AC && AC.state === 'suspended') AC.resume(); }
+function tone(freq, dur, type = 'square', vol = 0.08, slide = 0) {
+  if (!AC) return; const t = AC.currentTime;
+  const o = AC.createOscillator(), v = AC.createGain();
+  o.type = type; o.frequency.setValueAtTime(freq, t);
+  if (slide) o.frequency.exponentialRampToValueAtTime(Math.max(30, freq + slide), t + dur);
+  v.gain.setValueAtTime(vol, t); v.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+  o.connect(v).connect(AC.destination); o.start(t); o.stop(t + dur);
+}
+function noise(dur, vol = 0.1, hp = 800) {
+  if (!AC) return; const t = AC.currentTime;
+  const b = AC.createBuffer(1, Math.floor(AC.sampleRate * dur), AC.sampleRate);
+  const d = b.getChannelData(0); for (let i = 0; i < d.length; i++) d[i] = (Math.random() * 2 - 1) * (1 - i / d.length);
+  const s = AC.createBufferSource(); s.buffer = b;
+  const f = AC.createBiquadFilter(); f.type = 'highpass'; f.frequency.value = hp;
+  const v = AC.createGain(); v.gain.value = vol;
+  s.connect(f).connect(v).connect(AC.destination); s.start(t);
+}
+const SFX = {
+  key:   () => tone(1400 + rnd(-90, 90), 0.025, 'square', 0.016),
+  ok:    c => { noise(0.035, 0.02 + Math.min(0.04, c * 0.002), 3500); },
+  typo:  () => { tone(120, 0.1, 'square', 0.06, -40); noise(0.07, 0.06, 200); },
+  swing: () => noise(0.09, 0.06, 2500),
+  heavy: () => { noise(0.16, 0.08, 1200); tone(140, 0.15, 'sawtooth', 0.03, -60); },
+  clash: () => { tone(1800, 0.12, 'square', 0.05, -400); noise(0.08, 0.08, 3000); },
+  parry: () => { tone(2400, 0.08, 'square', 0.06); setTimeout(() => tone(3200, 0.25, 'triangle', 0.07), 50); noise(0.1, 0.06, 4000); },
+  hit:   () => { noise(0.18, 0.14, 300); tone(90, 0.18, 'square', 0.08, -40); },
+  crit:  () => { noise(0.3, 0.16, 200); tone(70, 0.35, 'sawtooth', 0.1, -30); tone(1600, 0.3, 'triangle', 0.05, -900); },
+  brk:   () => { tone(300, 0.25, 'sawtooth', 0.08, -200); noise(0.2, 0.08, 600); },
+  dodge: () => noise(0.06, 0.04, 5000),
+  select:() => tone(880, 0.05, 'square', 0.05),
+  go:    () => { tone(440, 0.12, 'square', 0.06); setTimeout(() => tone(880, 0.25, 'square', 0.06), 120); },
+  gong:  () => { tone(110, 1.4, 'sine', 0.2, -20); tone(220, 1.0, 'triangle', 0.06, -30); },
+};
+
+// ---------------------------------------------------------------- 한글 자모 (두벌식 타건 단위)
+// 판정은 자모(키 입력) 단위: '달' → ㄷ ㅏ ㄹ, '와' → ㅇ ㅗ ㅏ, '닭' → ㄷ ㅏ ㄹ ㄱ
+const CHO = 'ㄱㄲㄴㄷㄸㄹㅁㅂㅃㅅㅆㅇㅈㅉㅊㅋㅌㅍㅎ';
+const JUNG_C = 'ㅏㅐㅑㅒㅓㅔㅕㅖㅗㅘㅙㅚㅛㅜㅝㅞㅟㅠㅡㅢㅣ';
+const JONG_C = ' ㄱㄲㄳㄴㄵㄶㄷㄹㄺㄻㄼㄽㄾㄿㅀㅁㅂㅄㅅㅆㅇㅈㅊㅋㅌㅍㅎ';
+const SPLIT = { 'ㄳ':'ㄱㅅ','ㄵ':'ㄴㅈ','ㄶ':'ㄴㅎ','ㄺ':'ㄹㄱ','ㄻ':'ㄹㅁ','ㄼ':'ㄹㅂ','ㄽ':'ㄹㅅ','ㄾ':'ㄹㅌ','ㄿ':'ㄹㅍ','ㅀ':'ㄹㅎ','ㅄ':'ㅂㅅ',
+  'ㅘ':'ㅗㅏ','ㅙ':'ㅗㅐ','ㅚ':'ㅗㅣ','ㅝ':'ㅜㅓ','ㅞ':'ㅜㅔ','ㅟ':'ㅜㅣ','ㅢ':'ㅡㅣ' };
+const JOIN = {}; for (const k in SPLIT) JOIN[SPLIT[k]] = k;
+const isVowel = j => JUNG_C.includes(j);
+const isCons = j => CHO.includes(j) || (JONG_C.includes(j) && j !== ' ');
+function keysOf(ch) {
+  const c = ch.charCodeAt(0);
+  if (c >= 0xAC00 && c <= 0xD7A3) {
+    const s = c - 0xAC00, L = CHO[Math.floor(s / 588)], V = JUNG_C[Math.floor((s % 588) / 28)], T = JONG_C[s % 28];
+    return [L, ...(SPLIT[V] || V), ...(T === ' ' ? '' : (SPLIT[T] || T))];
+  }
+  if (SPLIT[ch]) return [...SPLIT[ch]];
+  return [ch];
+}
+const keysOfStr = s => [...s].flatMap(keysOf);
+// 두벌식 오토마타: 자모 배열 → 화면 문자열 (테스트·검증용)
+function compose(keys) {
+  let out = '', L = null, V = null, T = null;
+  const syl = () => L && V ? String.fromCharCode(0xAC00 + (CHO.indexOf(L) * 21 + JUNG_C.indexOf(V)) * 28 + Math.max(0, JONG_C.indexOf(T || ' '))) : (L || V || '');
+  const flush = () => { out += syl(); L = V = T = null; };
+  for (const k of keys) {
+    if (isCons(k)) {
+      if (L && V) {
+        if (!T) { if (JONG_C.includes(k) && !'ㄸㅃㅉ'.includes(k)) T = k; else { flush(); L = k; } }
+        else if (JOIN[T + k]) T = JOIN[T + k]; else { flush(); L = k; }
+      } else { if (L || V) flush(); L = k; }
+    } else if (isVowel(k)) {
+      if (L && V && T) {
+        const sp = SPLIT[T]; let nl;
+        if (sp) { T = sp[0]; nl = sp[1]; } else { nl = T; T = null; }
+        flush(); L = nl; V = k;
+      } else if (V) { if (JOIN[V + k]) V = JOIN[V + k]; else { flush(); V = k; } }
+      else if (L) V = k;
+      else V = k;
+    } else { flush(); out += k; }
+  }
+  return out + syl();
+}
+
+// ---------------------------------------------------------------- 문장 (저작권 없는 속담·사자성어·창작 대사)
+const SENT = {
+  ko: {
+    short: ['칼끝은 정직하다','달이 밝구나','바람을 베어라','고요히 베라','물러서지 마라','소리 없이','한칼에 끝낸다','눈을 떠라',
+      '숨을 골라라','하늘이 보인다','티끌 모아 태산','누워서 떡 먹기','그림의 떡','우물 안 개구리','식은 죽 먹기','쇠뿔도 단김에',
+      '금강산도 식후경','일석이조','오합지졸','파죽지세','일편단심','칼을 뽑았다','이제 끝이다','자, 덤벼라','첫눈이 내린다',
+      '마음을 비워라','발밑을 보라','저 달을 보라','칼은 말이 없다','등 뒤를 조심해','혼자가 아니다','아직 멀었다','허허실실','유비무환'],
+    mid: ['가는 말이 고와야 오는 말이 곱다','낮말은 새가 듣고 밤말은 쥐가 듣는다','원숭이도 나무에서 떨어진다','등잔 밑이 어둡다 했던가',
+      '천 리 길도 한 걸음부터','세 살 버릇 여든까지 간다','발 없는 말이 천 리 간다','호랑이도 제 말 하면 온다','돌다리도 두들겨 보고 건너라',
+      '사공이 많으면 배가 산으로 간다','백지장도 맞들면 낫다고 했다','공든 탑은 결코 무너지지 않는다','달빛 아래 칼날이 차갑게 빛난다',
+      '네 칼끝이 떨리고 있구나','서두르는 자가 먼저 쓰러진다','검은 손이 아니라 마음으로 쥔다','이 길 끝에서 너를 기다리마',
+      '바람이 멎으면 승부가 난다','오늘 밤 이 다리를 건널 수 없다','우물을 파도 한 우물을 파라','마파람에 게 눈 감추듯',
+      '꿩 먹고 알 먹고 둥지 털어 불 땐다','아는 길도 물어 가라 하였다','작은 고추가 더 맵다는 말을 아느냐','칼을 거두면 목숨은 살려 주마',
+      '첫 합에 모든 것을 걸어라','하룻강아지 범 무서운 줄 모른다','지렁이도 밟으면 꿈틀한다','뛰는 놈 위에 나는 놈 있다',
+      '소 잃고 외양간 고쳐 봐야 소용없다','무거운 칼일수록 천천히 휘둘러라','종로에서 뺨 맞고 한강에서 눈 흘긴다'],
+    long: ['열 길 물속은 알아도 한 길 사람 속은 모른다','콩 심은 데 콩 나고 팥 심은 데 팥 난다','달이 차면 기울고 칼이 빠르면 부러지기 쉽다',
+      '천 번을 휘둘러야 비로소 한 번 제대로 벨 수 있다','낮에는 밭을 갈고 밤에는 달빛 아래서 칼을 갈았다','이 칼은 스승께서 마지막으로 남기신 유품이다',
+      '원수를 베려거든 먼저 제 마음속 원망부터 베어 내라','바람이 대숲을 스칠 때 그 소리 사이로 칼이 지나간다','고요한 물처럼 서 있다가 번개처럼 움직여라',
+      '서리 내린 새벽길을 홀로 걸으며 나는 칼의 뜻을 물었다','이기려 하는 자는 지고 지지 않으려는 자가 끝내 이긴다','낫 놓고 기역 자도 모르는 자가 감히 검을 논하느냐',
+      '가랑비에 옷 젖는 줄 모른다더니 네 칼이 꼭 그렇구나','사람은 죽으면 이름을 남기고 범은 죽으면 가죽을 남긴다','동쪽 하늘이 밝아 오기 전에 이 승부를 끝내야 한다',
+      '칼을 쥔 손에 힘을 빼라 힘은 칼끝에만 실으면 된다','백 번 듣는 것보다 한 번 직접 베어 보는 것이 낫다','수많은 검객이 이 다리 위에서 달을 보며 쓰러졌다',
+      '꽃이 지는 소리를 들을 수 있다면 너도 검을 알게 되리라','칼날에 비친 달빛이 흔들리는 것은 네 마음이 흔들리기 때문이다','아무리 날랜 칼이라도 칼집에서 나오지 않으면 소용없다',
+      '첫눈이 내리던 그날 밤 우리는 이 자리에서 다시 만나기로 했다','등잔 밑이 어둡다더니 내 바로 뒤에 적이 숨어 있었구나','굽은 나무가 선산을 지킨다니 나도 끝까지 버티겠다',
+      '호랑이에게 물려 가도 정신만 차리면 살 수 있다고 했다','말 한마디로 천 냥 빚을 갚는다지만 칼 앞에선 말이 필요 없다','검을 잡은 지 십 년 만에 처음으로 두려움을 느꼈다',
+      '밤바람이 차구나 어서 칼을 뽑아라 오래 기다리지 않겠다','무너진 성벽 위에서 마지막 깃발을 지키던 자가 바로 나였다','그대가 쓰러진다면 그것은 칼이 아니라 마음이 먼저 진 것이다',
+      '높은 산에 오르려면 반드시 낮은 곳에서부터 걸음을 떼야 한다','팔은 안으로 굽는다지만 칼끝은 언제나 앞을 향해야 한다'],
+  },
+  en: {
+    short: ['Steel never lies.','The moon is high.','Cut the wind.','Breathe, then strike.','Haste makes waste.','Hold your ground.','Eyes forward.',
+      'No mercy tonight.','Draw your blade.','Silence is a sword.','Time is fleeting.','Well begun, half done.','Fortune favors the bold.','Look before you leap.',
+      'Strike true.','Keep your guard up.','One cut, one life.','Still water runs deep.','Actions speak louder.','Better late than never.',
+      'Quiet feet, quick hands.','Here I stand.','Mind your footing.','Yield to no one.','Every blade dulls.','Now or never.','Know your enemy.',
+      'Patience cuts deep.','Under the pale moon.','Ready? Begin.','Glory waits for no one.','Iron bends, never snaps.'],
+    mid: ['Where there is a will, there is a way.','The pen is mightier than the sword, they say.','Do not count your chickens before they hatch.',
+      'An idle sword grows rust in its sheath.','The wind carries the sound of distant steel.','Your blade trembles, and so does your heart.',
+      'Every master was once a clumsy beginner.','Bend like bamboo and the storm will pass.','Many hands make light work.','Cut once, but measure your step twice.',
+      'Speak softly and carry a sharp blade.','Night falls, and the duel begins at last.','He who hesitates on the bridge will fall.','Old habits die hard, even with a sword.',
+      'Rome was not built in a single day.','The early bird catches the worm.','Calm seas never made a skilled sailor.','Lightning never warns before it strikes.',
+      'Strike while the iron is still hot.','My master taught me patience, not mercy.','I have waited ten years for this night.','Two swords cannot share one sheath.',
+      'You fight well, but you think too slowly.','Keep your friends close and your blade closer.','Quick feet will save you more than steel.',
+      'Behind every cut lies a thousand drills.','Fear is a sharper blade than any steel.','Anger dulls the finest edge.','Only the moon saw what happened that night.',
+      'Leave now, and I will spare your life.','Even a falling leaf can cut, if it must.','Victory loves careful preparation.'],
+    long: ['A journey of a thousand miles begins with a single step, they say.','The moon hangs low over the bamboo grove as two shadows draw.',
+      'Practice one cut ten thousand times before you dare to boast.','When the wind stops and the leaves fall still, the duel will be decided.',
+      'Do not mistake my silence for weakness; my blade has spoken before.','I crossed nine mountains and three rivers to stand before you tonight.',
+      'The sharpest sword is useless if the hand that holds it shakes.','Honor is like a blade: once broken, it is never whole again.',
+      'Every scar on my arm is a lesson from someone stronger than me.','Still water reflects the moon, and a still mind reflects every move.',
+      'Rain on the roof, steel in my hand, and only one of us walks away.','If you wish to cut the moon, first learn to cut the shadow below.',
+      'Beneath the cherry blossoms, an old master waits for his last student.','Never draw your sword in anger, for anger always strikes too early.',
+      'Footsteps in the snow tell me you have followed me since dawn.','He who chases two rabbits at once will surely catch neither one.',
+      'Grief sharpened my blade, but patience taught me how to use it.','Knowledge without practice is a sword that never leaves its sheath.',
+      'Long ago, on this very bridge, my master fell beneath the autumn moon.','Our blades will meet only once, so make that first strike count.',
+      'Quiet the noise in your head and listen to the rhythm of the blade.','You may have faster hands, but I have walked this road far longer.',
+      'Victory belongs to the one who keeps breathing when the other forgets.','All that glitters is not gold, and not every shining blade is sharp.',
+      'Look closely at the falling leaf; it never fights the wind.','Tomorrow the sun will rise again, but one of us will not see it.',
+      'Underneath the calm surface of the lake, the current never stops.','Your stance is strong, but your eyes betray every move you plan.',
+      'In the end, the blade is only as honest as the heart that guides it.','Iron sharpens iron, and a worthy rival sharpens the spirit.',
+      'Every dawn I swear to be one breath faster than I was yesterday.','Zeal without discipline is a blade swung wildly in the dark.'],
+  },
+};
+const BLOCK_WORDS = { ko:['막아','받아','흘려','비켜','막는다'], en:['block','parry','guard','dodge','evade'] };
+const COUNTER_TEXT = { ko:['틈이 보인다','되받아친다','이번엔 내 차례','거기다','받아라'], en:['My turn!','Too slow!','Got you!','Wide open!','Take this!'] };
+
+// ---------------------------------------------------------------- 문장 준비·판정
+let sidSeq = 1;
+function prep(text, kind) {
+  const chars = [...text], units = chars.map(keysOf), words = [];
+  let s = 0;
+  for (let i = 0; i <= chars.length; i++) if (i === chars.length || chars[i] === ' ') { words.push({ s, e:i }); s = i + 1; }
+  const flat = [], charOf = [];
+  units.forEach((u, ci) => u.forEach(k => { flat.push(k); charOf.push(ci); }));
+  return { text, chars, units, words, flat, charOf, kind, id:sidSeq++, born:frame };
+}
+const firstKey = t => keysOf([...t][0])[0].toLowerCase();
+
+// 입력 문자열 → 글자별 상태. 0 안 침 · 1 치는 중(조합) · 2 정타 · 3 오타
+// 공백을 치면 다음 어절로 맞춰 다시 비교한다(빠뜨리거나 더 친 글자가 뒤 전체를 망치지 않게)
+function evaluate(sen, value) {
+  const n = sen.chars.length, st = new Array(n).fill(0);
+  const iw = value.split(' ');
+  let cursor = n, keys = 0;
+  for (let w = 0; w < iw.length; w++) {
+    const typedSpace = w < iw.length - 1;
+    const ik = keysOfStr(iw[w]);
+    keys += ik.length + (typedSpace ? 1 : 0);
+    if (w >= sen.words.length) continue;
+    const { s, e } = sen.words[w];
+    let k = 0;
+    for (let ci = s; ci < e; ci++) {
+      const tu = sen.units[ci]; let typed = 0, bad = false;
+      for (const u of tu) { if (k < ik.length) { typed++; if (ik[k] !== u) bad = true; } k++; }
+      st[ci] = bad ? 3 : typed === tu.length ? 2 : typed === 0 ? (typedSpace ? 3 : 0) : (typedSpace ? 3 : 1);
+    }
+    if (ik.length > k && e > s) st[e - 1] = 3;
+    if (typedSpace && e < n) st[e] = 2;
+    if (!typedSpace) { cursor = e; for (let ci = s; ci < e; ci++) if (st[ci] < 2) { cursor = ci; break; } }
+  }
+  // 끝: 마지막 어절을 다 쳤거나, 친 키 수가 문장 전체 키 수에 닿으면(띄어쓰기를 빠뜨려도 멈추지 않게)
+  let done = keys >= sen.flat.length;
+  const lw = sen.words.length - 1;
+  if (!done && iw.length === sen.words.length) {
+    const { s, e } = sen.words[lw]; let need = 0;
+    for (let ci = s; ci < e; ci++) need += sen.units[ci].length;
+    done = keysOfStr(iw[lw]).length >= need;
+  }
+  if (done) for (let i = 0; i < n; i++) if (st[i] < 2) st[i] = 3;
+  let ok = 0, cov = 0;
+  for (const x of st) { if (x === 2) ok++; if (x) cov++; }
+  return { st, acc:ok / n, prog:cov / n, cursor, done, keys };
+}
+// CPU 입력(자모 단위 정오 배열) → 같은 형식
+function cpuEval(sen, ck) {
+  const n = sen.chars.length, st = new Array(n).fill(0), typed = new Array(n).fill(0), bad = new Array(n).fill(false);
+  ck.forEach((ok, i) => { const ci = sen.charOf[i]; typed[ci]++; if (!ok) bad[ci] = true; });
+  let ok = 0, cov = 0;
+  for (let ci = 0; ci < n; ci++) {
+    st[ci] = bad[ci] ? 3 : typed[ci] === 0 ? 0 : typed[ci] < sen.units[ci].length ? 1 : 2;
+    if (st[ci] === 2) ok++; if (st[ci]) cov++;
+  }
+  const done = ck.length >= sen.flat.length;
+  return { st, acc:ok / n, prog:cov / n, cursor: ck.length < sen.flat.length ? sen.charOf[ck.length] : n, done, keys:ck.length };
+}
+
+// ---------------------------------------------------------------- 상대
+const PAL = (gi, hakama, band, hair = '#1a1410', skin = '#e8b98a') => ({ gi, hakama, band, hair, skin });
+const PLAYER_PAL = PAL('#2c3e70', '#151b2e', '#e74c3c');
+const OPPONENTS = [
+  { name:'돌쇠', title:'시골 도장 견습생', lv:1, quote:'타, 타자는 손가락으로 치는 거 맞지?',
+    pal:PAL('#b7a57a','#5a4a32','#c0392b'), cpm:150, err:0.09, fix:0.25, smart:0, parry:0.03, block:0.25, think:[40, 80], sky:0 },
+  { name:'청운', title:'청풍도장 사범', lv:3, quote:'글자 하나에 칼 한 번. 기본이 곧 오의다.',
+    pal:PAL('#e6e6e6','#1f3a6b','#2e86de'), cpm:300, err:0.045, fix:0.55, smart:0.6, parry:0.2, block:0.5, think:[24, 50], sky:2 },
+  { name:'백야', title:'달빛 아래의 검성', lv:7, quote:'네 손끝이 무엇을 치려는지, 이미 읽었다.',
+    pal:PAL('#f2f3f4','#5d6d7e','#f4d03f','#d5d8dc','#ecc9a0'), cpm:500, err:0.015, fix:0.85, smart:0.9, parry:0.5, block:0.4, think:[14, 30], sky:6 },
+];
+
+// ---------------------------------------------------------------- 픽셀 검객 (월하검객에서 가져옴)
+function px(x, y, w, h, c) { g.fillStyle = c; g.fillRect(Math.round(x), Math.round(y), w, h); }
+function line(x0, y0, x1, y1, c, w = 1) {
+  x0 = Math.round(x0); y0 = Math.round(y0); x1 = Math.round(x1); y1 = Math.round(y1);
+  const dx = Math.abs(x1 - x0), dy = -Math.abs(y1 - y0), sx = x0 < x1 ? 1 : -1, sy = y0 < y1 ? 1 : -1;
+  let err = dx + dy; g.fillStyle = c;
+  for (let i = 0; i < 200; i++) {
+    g.fillRect(x0, y0, w, w);
+    if (x0 === x1 && y0 === y1) break;
+    const e2 = 2 * err; if (e2 >= dy) { err += dy; x0 += sx; } if (e2 <= dx) { err += dx; y0 += sy; }
+  }
+}
+const BASE = { s:{ lean:1, hx:7, hy:-19, ang:-32, sp:5, cr:0, kick:null } };
+const M = (b, o) => Object.assign({}, b, o || {});
+// 공격 연출: 짧은=빠른 베기(찌르듯), 중간=베기, 긴=내려베기, 되치기=일섬
+const STYLE = {
+  short:  { pw:{ lean:-2, hx:-1, hy:-19, ang:0, sp:6 },     pa:{ lean:4, hx:15, hy:-19, ang:0, sp:10 }, thrust:1 },
+  mid:    { pw:{ lean:-2, hx:1, hy:-25, ang:-80, sp:6 },    pa:{ lean:4, hx:13, hy:-18, ang:20, sp:10 }, heavy:1 },
+  long:   { pw:{ lean:-3, hx:0, hy:-31, ang:-110, sp:5 },   pa:{ lean:5, hx:13, hy:-10, ang:50, sp:11, cr:3 }, heavy:1 },
+  counter:{ pw:{ lean:-2, hx:-3, hy:-12, ang:170, sp:8, cr:2 }, pa:{ lean:5, hx:16, hy:-21, ang:-5, sp:12 }, heavy:1, issen:1 },
+};
+let frame = 0;
+class Fig {
+  constructor(home, dir, pal) { this.home = home; this.x = home; this.tx = home; this.y = 0; this.dir = dir; this.pal = pal;
+    this.state = 'idle'; this.t = 0; this.dur = 0; this.flash = 0; this.kb = 0; this.atk = STYLE.short; this.lastKey = -99; }
+  set(s, d = 0) { this.state = s; this.t = 0; this.dur = d; }
+  update() {
+    this.t++; if (this.flash > 0) this.flash--;
+    this.x += (this.tx - this.x) * 0.32;
+    if (this.kb) { this.x -= this.kb * this.dir; this.kb *= 0.8; if (Math.abs(this.kb) < 0.05) this.kb = 0; }
+    if (this.dur && this.t >= this.dur && this.state !== 'dead') this.set('idle');
+  }
+}
+function pose(f) {
+  const t = f.t;
+  switch (f.state) {
+    case 'windup': return M(BASE.s, f.atk.pw);
+    case 'active': return M(BASE.s, f.atk.pa);
+    case 'recover': return t < 4 ? M(BASE.s, f.atk.pa) : M(BASE.s, { lean:(f.atk.pa.lean || 0) / 2 });
+    case 'guard': case 'block': return M(BASE.s, { lean:0, hx:6, hy:-27, ang:-8, sp:6 });
+    case 'parry': return M(BASE.s, { lean:2, hx:8, hy:-26, ang:-60, sp:8 });
+    case 'stagger': return M(BASE.s, { lean:-4, hx:-2, hy:-27, ang:-120 + Math.sin(t * 0.6) * 10, sp:8 });
+    case 'hit': return M(BASE.s, { lean:-4, hx:3, hy:-16, ang:-70, sp:7, cr:1 });
+    case 'breath': return M(BASE.s, { lean:-1, hx:5, hy:-12 + (Math.floor(t / 10) % 2), ang:40, sp:6, cr:3 });
+    default: {
+      const typing = frame - f.lastKey < 5;
+      return M(BASE.s, { hy:-19 + (Math.floor(frame / 30) % 2 ? 0 : 1) + (typing ? -1 : 0), ang:typing ? -38 : -32 });
+    }
+  }
+}
+function drawFighter(f) {
+  const P = f.pal, d = f.dir, X = Math.round(f.x), Y = GROUND - Math.round(f.y);
+  const hurt = f.flash > 0 && f.flash % 4 < 2;
+  const C = c => hurt ? '#ffffff' : c;
+  g.fillStyle = 'rgba(0,0,0,0.35)'; g.fillRect(X - 10, GROUND, 21, 2);
+  if (f.state === 'dead') {
+    const hx = X - 14 + (d > 0 ? -8 : 22);
+    px(X - 14, Y - 5, 22, 5, C(P.hakama)); px(X - 12, Y - 6, 14, 2, C(P.gi));
+    px(hx, Y - 6, 7, 6, C(P.skin)); px(hx, Y - 7, 7, 2, P.hair);
+    line(X + 10 * d, Y - 1, X + 30 * d, Y - 2, '#c9d1d9');
+    return;
+  }
+  const p = pose(f);
+  const L = lx => X + lx * d;
+  const cr = p.cr, lean = p.lean;
+  const back = -p.sp, front = p.sp;
+  g.fillStyle = C(P.hakama);
+  for (let y = -12 + cr; y <= 0; y++) {
+    const k = (y + 12 - cr) / Math.max(1, 12 - cr);
+    const xa = Math.round(-4 + back * k * 0.9), xb = Math.round(3 + front * k * 0.9);
+    g.fillRect(Math.min(L(xa), L(xb)), Y + y, Math.abs(L(xb) - L(xa)) + 1, 1);
+  }
+  px(Math.min(L(back - 3), L(back)), Y - 1, 4, 1, C('#d8d0c0'));
+  line(L(0), Y - 7 + cr, L(0), Y - 1, 'rgba(0,0,0,0.35)');
+  px(Math.min(L(front), L(front + 3)), Y - 1, 4, 1, C('#d8d0c0'));
+  const by = Y - 24 + cr, bx = lean;
+  g.fillStyle = C(P.gi);
+  for (let y = 0; y < 12; y++) {
+    const sh = Math.round(lean * (1 - y / 12));
+    g.fillRect(Math.min(L(-4 + sh), L(3 + sh)), by + y, 8, 1);
+  }
+  line(L(-1 + bx), by, L(1 + bx), by + 4, C(P.skin)); line(L(2 + bx), by, L(1 + bx), by + 4, C(P.skin));
+  px(Math.min(L(-4), L(3)), by + 11, 8, 2, C(P.band));
+  const hx0 = bx + lean * 0.4, hy = by - 8;
+  g.fillStyle = C(P.skin); g.fillRect(Math.min(L(-3 + hx0), L(2 + hx0)), hy, 6, 7);
+  g.fillStyle = P.hair; g.fillRect(Math.min(L(-3 + hx0), L(2 + hx0)), hy - 1, 6, 3);
+  g.fillRect(Math.min(L(-4 + hx0), L(-3 + hx0)), hy, 2, 5);
+  g.fillRect(Math.min(L(-5 + hx0), L(-3 + hx0)), hy - 3, 3, 2);
+  px(Math.min(L(-4 + hx0), L(2 + hx0)), hy + 1, 7, 1, C(P.band));
+  px(L(-6 + hx0), hy + 1 + (Math.sin(frame * 0.15) > 0 ? 1 : 0), 2, 1, C(P.band));
+  px(L(1 + hx0), hy + 3, 1, 1, '#1a1a1a');
+  const sx = L(1 + bx), sy = by + 2, hxW = L(p.hx), hyW = Y + p.hy;
+  line(sx, sy, hxW, hyW, C(P.gi), 2);
+  px(hxW - 1, hyW - 1, 3, 3, C(P.skin));
+  const a = p.ang * Math.PI / 180, ux = Math.cos(a) * d, uy = Math.sin(a);
+  line(hxW - ux * 3, hyW - uy * 3, hxW + ux * 2, hyW + uy * 2, '#3b2a1a', 2);
+  px(hxW + ux * 3 - 1, hyW + uy * 3 - 1, 3, 3, '#c9a227');
+  let blade = '#d7dee6';
+  if (f.state === 'windup' && f.atk.heavy) blade = (frame % 4 < 2) ? '#ff6b5b' : '#ffe0d0';
+  if (f.atk.issen && (f.state === 'windup' || f.state === 'active')) blade = frame % 6 < 3 ? '#ffd84a' : '#fff6c0';
+  line(hxW + ux * 4, hyW + uy * 4, hxW + ux * 24, hyW + uy * 24, blade);
+  px(hxW + ux * 24, hyW + uy * 24, 1, 1, '#ffffff');
+  if (f.state === 'active') {
+    g.globalAlpha = 0.55;
+    const col = f.atk.issen ? '#ffe066' : f.atk.heavy ? '#ffb199' : '#ffffff';
+    if (f.atk.thrust) {
+      for (let i = 1; i <= 3; i++) line(hxW + ux * (24 - i * 7), hyW + uy * (24 - i * 7) - 2, hxW + ux * (24 - i * 7) - 4 * d, hyW + uy * (24 - i * 7) - 2, col);
+      for (let i = 1; i <= 3; i++) line(hxW + ux * (24 - i * 7), hyW + uy * (24 - i * 7) + 2, hxW + ux * (24 - i * 7) - 4 * d, hyW + uy * (24 - i * 7) + 2, col);
+    } else {
+      for (let i = 0; i < 3; i++) {
+        const aa = a - (i + 1) * 0.35;
+        line(hxW + Math.cos(aa) * d * 10, hyW + Math.sin(aa) * 10, hxW + Math.cos(aa) * d * 26, hyW + Math.sin(aa) * 26, col);
+      }
+    }
+    if (f.atk.issen) for (let i = 1; i < 6; i++) line(X - d * i * 9, Y - 20, X - d * (i * 9 + 6), Y - 20, '#ffe066');
+    g.globalAlpha = 1;
+  }
+}
+
+// ---------------------------------------------------------------- 배경 (월하검객 달밤)
+const SKIES = [
+  ['#1a2138','#2a3350','#3d4a6b','#5a6a8a'], ['#1c1430','#2e2148','#4a2f5e','#6d4470'],
+  ['#0d1b2a','#1b2f45','#2c4a63','#466b85'], ['#08080f','#121222','#1d1d33','#2b2b48'],
+  ['#2a1a10','#4a2a18','#7a4020','#b0602a'], ['#200808','#3a0e10','#5e1a1a','#8a2a22'],
+  ['#05060c','#0b1022','#14203d','#22345e'],
+];
+const bgCache = {};
+function makeBg(i) {
+  if (bgCache[i]) return bgCache[i];
+  const c = document.createElement('canvas'); c.width = W; c.height = H;
+  const b = c.getContext('2d'); const sk = SKIES[i % SKIES.length];
+  for (let y = 0; y < GROUND; y++) {
+    const k = y / GROUND * (sk.length - 1), i0 = Math.floor(k), fr = k - i0;
+    for (let x = 0; x < W; x += 1) {
+      const thr = ((x % 2) * 2 + (y % 2)) / 4;
+      b.fillStyle = sk[Math.min(sk.length - 1, i0 + (fr > thr + 0.12 ? 1 : 0))];
+      b.fillRect(x, y, 1, 1);
+    }
+  }
+  let seed = 7 + i * 13; const R = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+  for (let s = 0; s < 70; s++) { b.fillStyle = R() > 0.8 ? '#ffffff' : '#9aa6c0'; b.fillRect(Math.floor(R() * W), Math.floor(R() * 110), 1, 1); }
+  const mx = 300 - i * 18, my = 150 - (i % 3) * 6, mr = i === 6 ? 22 : 15;
+  const moonC = i === 5 ? '#ffb3a0' : i === 4 ? '#ffd27a' : '#f4efd8';
+  for (let y = -mr - 6; y <= mr + 6; y++) for (let x = -mr - 6; x <= mr + 6; x++) {
+    const r = Math.hypot(x, y);
+    if (r <= mr) { b.fillStyle = (x + y * 0.5 > mr * 0.5 && (x + y) % 2 === 0) ? '#d8d2b8' : moonC; b.fillRect(mx + x, my + y, 1, 1); }
+    else if (r <= mr + 6 && (x + y) % 2 === 0 && R() > (r - mr) / 6) { b.fillStyle = 'rgba(244,239,216,0.12)'; b.fillRect(mx + x, my + y, 1, 1); }
+  }
+  const ridge = (base, amp, col, f1, f2) => {
+    b.fillStyle = col;
+    for (let x = 0; x < W; x++) {
+      const h = base - amp * (0.5 + 0.3 * Math.sin(x * f1 + i) + 0.2 * Math.sin(x * f2 + i * 3));
+      b.fillRect(x, Math.round(h), 1, GROUND - Math.round(h));
+    }
+  };
+  ridge(168, 40, 'rgba(10,12,24,0.55)', 0.013, 0.041);
+  ridge(178, 26, 'rgba(6,8,16,0.75)', 0.021, 0.067);
+  for (let k = 0; k < 18; k++) {
+    const x = Math.floor(R() * W), w = 2 + Math.floor(R() * 2), top = 120 + Math.floor(R() * 40);
+    b.fillStyle = '#0a120c'; b.fillRect(x, top, w, GROUND - top);
+    for (let y = top + 8; y < GROUND; y += 12 + Math.floor(R() * 4)) { b.fillStyle = '#16241a'; b.fillRect(x - 1, y, w + 2, 1); }
+    b.fillStyle = '#0d1a10';
+    for (let l = 0; l < 4; l++) { const ly = top + Math.floor(R() * 30); b.fillRect(x + (R() > 0.5 ? w : -5), ly, 5, 1); }
+  }
+  for (let y = GROUND; y < H; y++) {
+    for (let x = 0; x < W; x++) {
+      const plank = Math.floor((x + (y - GROUND) * 3) / 32);
+      let col = (plank % 2) ? '#3a2a1c' : '#33251a';
+      if ((x + (y - GROUND) * 3) % 32 === 0) col = '#1e150e';
+      if (y === GROUND) col = '#5a4430';
+      if ((x * 7 + y * 13) % 29 === 0) col = '#2a1e14';
+      b.fillStyle = col; b.fillRect(x, y, 1, 1);
+    }
+  }
+  return (bgCache[i] = c);
+}
+
+// ---------------------------------------------------------------- 연출 상태
+let parts = [], popups = [], tparts = [], cfx = [], shatters = [], blades = [], events = [];
+let hitstop = 0, shake = 0, flashScreen = 0, slowmo = 0;
+function spark(x, y, col, n = 10, sp = 2.5) {
+  for (let i = 0; i < n; i++) { const a = rnd(0, Math.PI * 2), v = rnd(0.5, sp);
+    parts.push({ x, y, vx:Math.cos(a) * v, vy:Math.sin(a) * v - 0.8, life:rndi(10, 24), col, g:0.12 }); }
+}
+function tspark(x, y, col, n, sp) {   // 글자 위 불꽃 (고해상도 레이어)
+  for (let i = 0; i < n; i++) { const a = rnd(0, Math.PI * 2), v = rnd(0.3, sp);
+    tparts.push({ x, y, vx:Math.cos(a) * v, vy:Math.sin(a) * v - 0.4, life:rndi(8, 18), col, sz:rnd(0.5, 1.2) }); }
+}
+function popup(str, x, y, col, size = 9, life = 60) { popups.push({ str, x, y, col, life, max:life, size }); }
+const petals = Array.from({ length:22 }, () => ({ x:rnd(0, W), y:rnd(0, H), vx:rnd(-0.5, -0.15), vy:rnd(0.15, 0.45), ph:rnd(0, 6) }));
+function later(n, fn) { events.push({ t:n, fn }); }
+const eventLog = [];
+function log(s) { eventLog.push(`[R${round} ${Math.ceil(timer / 60)}s] ${s}`); if (eventLog.length > 200) eventLog.shift(); }
+
+// ---------------------------------------------------------------- 게임 상태
+let scene = 'title', menuIdx = 0, lang = 'ko', oppIdx = 0, opp = OPPONENTS[0];
+let pl = null, cp = null, slots = [], recent = [];
+let round = 1, wins = [0, 0], phase = 'intro', phaseT = 0, timer = 0, roundWinner = -1;
+let ex = null, pending = null, imeWarn = 0;
+const emptyTy = () => ({ st:null, keys:0, acc:0, prog:0, cursor:0, done:false });
+const newStats = () => ({ keys:0, frames:0, sent:0, accSum:0, maxCombo:0, parry:0, hits:0, typos:0, fixes:0, dmg:0 });
+function makeDuelist(isPlayer, lv) {
+  return { isPlayer, cpu:lv, name:isPlayer ? '나' : lv.name, hp:100, ki:100, kiCd:0, state:'type', sel:-1, sid:0, hl:0,
+    main:emptyTy(), ctr:emptyTy(), saved:'', breathSaved:'', breathT:0, needBreath:false, think:40, ct:null, cc:null, combo:0, stats:newStats(), fig:null };
+}
+const other = D => D === pl ? cp : pl;
+
+function newSentence(kind, exclude) {
+  const pool = SENT[lang][kind];
+  for (let tries = 0; tries < 120; tries++) {
+    const t = pick(pool);
+    if (tries < 100 && recent.includes(t)) continue;
+    if (exclude.includes(firstKey(t))) continue;
+    recent.push(t); if (recent.length > 45) recent.shift();
+    return prep(t, kind);
+  }
+  return prep(pool.find(t => !exclude.includes(firstKey(t))) || pool[0], kind);
+}
+function fillSlots() { slots = []; for (const k of KINDS) slots.push(newSentence(k, slots.map(s => firstKey(s.text)))); }
+function replaceSlot(i) {
+  slots[i] = newSentence(slots[i].kind, slots.filter((_, j) => j !== i).map(s => firstKey(s.text)));
+  for (const D of [pl, cp]) if (D.sel === i) loseSlot(D);
+}
+function loseSlot(D) {
+  D.sel = -1; D.main = emptyTy(); D.ct = null; D.saved = '';
+  if (D.isPlayer) { if (D.state === 'type') setInput(''); }
+  else D.think = rndi(...D.cpu.think);
+}
+
+// ---------------------------------------------------------------- 숨겨진 입력창 (IME)
+const inp = document.getElementById('ime');
+let switching = false;
+function setInput(v) {
+  // blur로 진행 중인 IME 조합을 끊고 값을 바꾼 뒤 다시 포커스
+  switching = true;
+  try { inp.blur(); inp.value = v; lastValue = v; } finally { switching = false; }
+  inp.focus();
+  try { inp.setSelectionRange(v.length, v.length); } catch (e) {}
+}
+inp.addEventListener('input', onValue);
+inp.addEventListener('compositionupdate', () => setTimeout(onValue, 0));
+inp.addEventListener('compositionend', () => setTimeout(onValue, 0));
+inp.addEventListener('blur', () => { if (!switching && !inp.disabled) setTimeout(() => inp.focus(), 0); });
+window.addEventListener('load', () => inp.focus());
+let lastValue = '';
+function onValue() {
+  if (switching) return;
+  const v = inp.value;
+  if (v === lastValue) return;
+  lastValue = v;
+  if (scene !== 'fight') return;
+  if (phase !== 'fight') { if (v) setInput(''); lastValue = ''; return; }
+  if (lang === 'en' && /[ㄱ-ㅎㅏ-ㅣ가-힣]/.test(v)) imeWarn = 120;
+  if (lang === 'ko' && /[a-zA-Z]/.test(v)) imeWarn = 120;
+  if (pl.state === 'type') playerType(v);
+  else if (pl.state === 'defend') playerDefend(v);
+  else if (pl.state === 'counter') playerCounter(v);
+  else if (v) { setInput(''); lastValue = ''; }
+}
+function playerType(v) {
+  const P = pl;
+  if (P.sel >= 0 && slots[P.sel].id !== P.sid) loseSlot(P);
+  if (!v) { if (P.sel >= 0) { P.sel = -1; P.main = emptyTy(); } return; }   // 다 지우면 다시 고를 수 있다
+  if (P.sel < 0) {
+    const k0 = keysOf([...v][0])[0].toLowerCase();
+    let idx = slots.findIndex(s => firstKey(s.text) === k0);
+    if (idx < 0) idx = P.hl;
+    P.sel = idx; P.sid = slots[idx].id; P.main = emptyTy(); P.hl = idx;
+    SFX.select();
+  }
+  const sen = slots[P.sel];
+  const r = evaluate(sen, v);
+  applyTyping(P, r, sen, P.main);
+  if (r.done) finishSentence(P);
+}
+function playerDefend(v) {
+  if (!ex || ex.stage !== 'defend') return;
+  const r = evaluate(ex.wsen, v);
+  if (r.keys > ex.dkeys) { SFX.key(); pl.fig.lastKey = frame; }
+  ex.dkeys = r.keys; ex.dst = r.st;
+  if (r.done) defenseResult(r.acc < 1 ? 'fail' : ex.t <= PARRY_F ? 'parry' : 'block');
+}
+function playerCounter(v) {
+  if (!ex || ex.stage !== 'counter') return;
+  const r = evaluate(ex.csen, v);
+  applyTyping(pl, r, ex.csen, pl.ctr);
+  if (r.done) counterDone(pl);
+}
+
+// 입력 결과 반영: 글자 이펙트, 연타, 기력
+function applyTyping(D, r, sen, ty) {
+  const prev = ty.st, dk = r.keys - ty.keys;
+  if (dk > 0) { D.stats.keys += dk; D.fig.lastKey = frame; if (D.isPlayer) SFX.key(); }
+  if (dk < 0) { penalty(D, KI_FIX); D.stats.fixes++; }
+  let newBad = 0, newOk = 0, lastOk = -1;
+  if (dk > 0) for (let ci = 0; ci < r.st.length; ci++) {
+    const was = prev ? prev[ci] : 0;
+    if (r.st[ci] === 3 && was !== 3) { newBad++; addCharFx(sen, ci, 'crack', D); }
+    else if (r.st[ci] === 2 && was !== 2 && sen.chars[ci] !== ' ') { newOk++; D.combo++; lastOk = ci; addCharFx(sen, ci, 'hit', D); }
+  }
+  if (newBad) { D.combo = 0; penalty(D, KI_TYPO); D.stats.typos += newBad; if (D.isPlayer || cpOnPlayerRow()) SFX.typo(); }
+  if (newOk && D.isPlayer) SFX.ok(D.combo);
+  if (lastOk >= 0 && D.combo >= 10 && Math.floor(D.combo / 10) !== Math.floor((D.combo - newOk) / 10)) {
+    const p = charPos(sen, lastOk);
+    if (p) popup(`${Math.floor(D.combo / 10) * 10}연타`, p.x, p.y - 9, D.isPlayer ? '#9fd8ff' : '#ff9a9a', 8, 45);
+  }
+  D.stats.maxCombo = Math.max(D.stats.maxCombo, D.combo);
+  Object.assign(ty, { st:r.st, keys:r.keys, acc:r.acc, prog:r.prog, cursor:r.cursor, done:r.done });
+}
+const cpOnPlayerRow = () => cp.sel >= 0 && cp.sel === pl.sel;
+function penalty(D, n) { D.ki = Math.max(0, D.ki - n); D.kiCd = 45; if (D.ki <= 0) D.needBreath = true; }
+function startBreath(D) {
+  D.needBreath = false; D.state = 'breath'; D.breathT = BREATH_F; D.fig.set('breath');
+  popup('호흡 흐트러짐', D.fig.x, GROUND - 58, '#e6a35c', 7);
+  if (D.isPlayer) { D.breathSaved = inp.value; switching = true; inp.blur(); inp.disabled = true; switching = false; }
+  log(`${D.name} 호흡 흐트러짐`);
+}
+function endBreath(D) {
+  D.state = 'type'; D.ki = 35; D.fig.set('idle');
+  if (D.isPlayer) { inp.disabled = false; setInput(D.breathSaved); lastValue = inp.value; }
+}
+
+// ---------------------------------------------------------------- 공방
+const hasMomentum = D => D.state === 'type' && D.sel >= 0 && slots[D.sel].kind === 'long' && D.main.prog >= 0.5;
+
+function finishSentence(D) {
+  const idx = D.sel, O = other(D), acc = D.main.acc;
+  if (pending && pending.idx === idx && pending.who === O) { headOn(O, pending.acc, D, acc, idx); return; }
+  if (O.state === 'type' && O.sel === idx) {   // 같은 문장 정면 승부: 0.2초 기다려 본다
+    pending = { who:D, idx, acc, t:0 };
+    D.state = 'ready'; D.fig.atk = STYLE[slots[idx].kind]; D.fig.set('windup');
+    if (D.isPlayer) setInput('');
+    return;
+  }
+  launch(D, O, idx, acc);
+}
+function headOn(A, accA, B, accB, idx) {
+  pending = null;
+  const pa = accA >= 1, pb = accB >= 1;
+  if (pa === pb) {   // 칼 부딪힘
+    addShatter(slots[idx], idx, A, B);
+    A.sel = B.sel = -1; A.main = emptyTy(); B.main = emptyTy();
+    for (const D of [A, B]) { D.state = 'attack'; D.fig.atk = STYLE.mid; D.fig.set('active', 10); if (D.isPlayer) setInput(''); }
+    pl.fig.tx = W / 2 - 13; cp.fig.tx = W / 2 + 13;
+    replaceSlot(idx);
+    later(6, () => { spark(W / 2, GROUND - 22, '#fff6a0', 26, 3.5); spark(W / 2, GROUND - 22, '#ffffff', 10, 2); SFX.clash(); hitstop = 10; shake = 4; flashScreen = 4; });
+    popup('칼 부딪힘!', W / 2, GROUND - 56, '#fff6a0', 11);
+    recoverLater(A, 30); recoverLater(B, 30);
+    log('칼 부딪힘');
+    return;
+  }
+  const win = pa ? A : B, lose = pa ? B : A;
+  if (lose.state === 'ready') lose.state = 'type';
+  log(`정면 승부: ${win.name} 승`);
+  launch(win, lose, idx, 1, { noDefense:true, label:'정면 승부!' });
+}
+function launch(att, def, idx, acc, opt = {}) {
+  const sen = slots[idx], kind = sen.kind, power = POWER[kind];
+  const mom = !opt.noDefense && kind === 'short' && hasMomentum(def);
+  addShatter(sen, idx, att);
+  addBlade(idx, att, def);
+  att.sel = -1; att.main = emptyTy(); att.ct = null; att.state = 'attack';
+  if (att.isPlayer) setInput('');
+  if (def.state === 'ready') def.state = 'type';
+  replaceSlot(idx);
+  att.stats.sent++; att.stats.accSum += acc;
+  hitstop = Math.max(hitstop, kind === 'long' ? 7 : 4); shake = Math.max(shake, kind === 'long' ? 3 : 2);
+  (kind === 'short' ? SFX.swing : SFX.heavy)();
+  att.fig.atk = STYLE[kind]; att.fig.set('windup'); att.fig.tx = def.fig.home - 30 * att.fig.dir;
+  const hit = Math.random() < acc;
+  log(`${att.name} ${KIND_NAME[kind]} 공격 (정확도 ${Math.round(acc * 100)}%)${hit ? '' : ' → 빗나감'}`);
+  if (!hit) {
+    later(10, () => { att.fig.set('active', 8); SFX.dodge(); popup('빗나감!', def.fig.x, GROUND - 52, '#c8c8c8', 9); recoverLater(att, 22); });
+    return;
+  }
+  if (opt.noDefense || mom) {
+    if (mom) popup('기세!', def.fig.x, GROUND - 64, '#ffd84a', 9);
+    later(10, () => { strike(att, def, power, kind, mom ? '기세로 버팀' : opt.label); recoverLater(att, 24); });
+    return;
+  }
+  startDefense(att, def, kind, power);
+}
+function startDefense(att, def, kind, power) {
+  const word = pick(BLOCK_WORDS[lang]);
+  ex = { att, def, kind, power, t:0, stage:'defend', word, wsen:prep(word, 'block'), dst:null, dkeys:0, csen:null };
+  if (def.state === 'breath') { def.saved = def.breathSaved; if (def.isPlayer) inp.disabled = false; }
+  else def.saved = def.isPlayer && def.state === 'type' && def.sel >= 0 ? inp.value : '';
+  def.state = 'defend'; def.fig.set('guard');
+  if (def.isPlayer) { setInput(''); lastValue = ''; }
+  else {
+    const c = def.cpu, r = Math.random();
+    if (r < c.parry) { ex.cpuAt = rndi(16, PARRY_F - 2); ex.cpuOk = true; }
+    else if (r < c.parry + c.block) { ex.cpuAt = rndi(PARRY_F + 4, BLOCK_F - 6); ex.cpuOk = true; }
+    else { ex.cpuAt = Math.random() < 0.5 ? rndi(30, 80) : BLOCK_F + 1; ex.cpuOk = false; }
+  }
+}
+function defenseResult(res) {
+  const { att, def, power, kind } = ex;
+  log(`${def.name} 방어: ${res}`);
+  if (res === 'parry') {
+    def.stats.parry++;
+    popup('받아넘기기!', def.fig.x, GROUND - 60, '#ffe066', 10);
+    SFX.parry(); flashScreen = 6; hitstop = 10; shake = 3;
+    spark((att.fig.x + def.fig.x) / 2, GROUND - 24, '#fff6a0', 22, 3.5);
+    att.fig.set('stagger', 60); att.fig.kb = 1.5; att.state = 'stun';
+    def.fig.set('parry', 10);
+    ex.stage = 'counter'; ex.t = 0;
+    ex.csen = prep(pick(COUNTER_TEXT[lang]), 'counter');
+    def.state = 'counter'; def.ctr = emptyTy(); def.combo = def.combo || 0;
+    if (def.isPlayer) { setInput(''); lastValue = ''; }
+    else def.cc = { ck:[], timer:rndi(8, 16), fix:0 };
+    return;
+  }
+  const blocked = res === 'block';
+  strike(att, def, blocked ? Math.round(power * 0.25) : power, kind, blocked ? '막기!' : '', blocked);
+  endExchange();
+}
+function counterDone(D) {
+  const acc = D.ctr.acc, hit = Math.random() < acc, A = ex.att;
+  addShatter(ex.csen, -1, D);
+  D.stats.sent++; D.stats.accSum += acc;
+  log(`${D.name} 되치기 ${hit ? '성공' : '빗나감'}`);
+  if (hit) {
+    D.fig.atk = STYLE.counter; D.fig.tx = A.fig.home + 22 * D.fig.dir;
+    strike(D, A, POWER.short * 2, 'counter', '되치기 일섬!');
+    later(18, () => { D.fig.tx = D.fig.home; });
+  } else popup('빗나감!', A.fig.x, GROUND - 52, '#c8c8c8', 9);
+  endExchange();
+}
+function endExchange() {
+  if (!ex) return;
+  const { att, def } = ex;
+  ex = null;
+  if (def.state === 'defend' || def.state === 'counter') {
+    def.state = 'type';
+    if (def.sel >= 0 && slots[def.sel].id !== def.sid) loseSlot(def);
+    if (def.isPlayer) { setInput(def.saved || ''); lastValue = inp.value; if (!inp.value) { def.sel = -1; def.main = emptyTy(); } }
+  }
+  recoverLater(att, 22);
+}
+function recoverLater(D, n) {
+  later(n, () => {
+    if (phase !== 'fight') return;
+    if (D.state === 'attack' || D.state === 'stun') { D.state = 'type'; D.sel = -1; D.main = emptyTy(); if (D.isPlayer) { setInput(''); lastValue = ''; } else D.think = rndi(...D.cpu.think); }
+    D.fig.tx = D.fig.home; if (D.fig.state !== 'hit' && D.fig.state !== 'dead') D.fig.set('idle');
+  });
+}
+function strike(att, def, dmg, kind, label, blocked = false) {
+  att.fig.atk = STYLE[kind]; att.fig.set('active', 8);
+  later(8, () => { if (att.fig.state === 'active') att.fig.set('recover', 12); });
+  const cx = (att.fig.x + def.fig.x) / 2, cy = GROUND - 22;
+  if (dmg > 0) {
+    def.hp = Math.max(0, def.hp - dmg); def.fig.flash = 14;
+    att.stats.hits++; att.stats.dmg += dmg;
+    popup('-' + dmg, def.fig.x + rnd(-6, 6), GROUND - 46, '#ff6b6b', 9);
+  }
+  if (blocked) { def.fig.set('block', 14); def.fig.kb = 1; spark(cx, cy, '#ffd27a', 12, 2.2); SFX.clash(); hitstop = Math.max(hitstop, 5); }
+  else if (dmg > 0) {
+    def.fig.set('hit', 18); def.fig.kb = kind === 'long' || kind === 'counter' ? 2.5 : 1.6;
+    const big = kind === 'long' || kind === 'counter';
+    spark(def.fig.x, cy, '#ff4d4d', big ? 26 : 14, big ? 4 : 3); spark(def.fig.x, cy, '#ffffff', 6, 2);
+    hitstop = Math.max(hitstop, big ? 14 : kind === 'mid' ? 8 : 5); shake = Math.max(shake, big ? 6 : kind === 'mid' ? 3 : 2);
+    (big ? SFX.crit : SFX.hit)();
+    if (kind === 'counter') flashScreen = 8;
+  }
+  if (label) popup(label, def.fig.x, GROUND - 60, kind === 'counter' ? '#ffd84a' : blocked ? '#9fe8ff' : '#ffffff', 9);
+  if (def.hp <= 0 && phase === 'fight') koRound(att);
+}
+
+// ---------------------------------------------------------------- 이펙트 등록
+function addCharFx(sen, ci, type, who) {
+  cfx.push({ sid:sen.id, ci, type, who, t:0, combo:who.combo });
+  const p = charPos(sen, ci);
+  if (!p) return;
+  if (type === 'hit') {
+    const big = who.combo >= 10;
+    tspark(p.x, p.y + p.size / 2, who.isPlayer ? '#bfe4ff' : '#ffb0a0', big ? 9 : 4, big ? 1.8 : 1.1);
+    if (big) tspark(p.x, p.y + p.size / 2, '#fff6c0', 4, 2.2);
+  } else tspark(p.x, p.y + p.size / 2, '#ff3b30', 6, 1.2);
+}
+// 화면에 있는 문장의 글자 위치(저해상도 좌표)
+const sentPos = new Map();   // sid → {x0, y, L}
+function charPos(sen, ci) {
+  const sp = sentPos.get(sen.id); if (!sp) return null;
+  return { x:sp.x0 + sp.L.xs[ci] + sp.L.ws[ci] / 2, y:sp.y, size:sp.L.size };
+}
+function addShatter(sen, idx, who, who2) {
+  const sp = sentPos.get(sen.id); if (!sp) return;
+  shatters.push({ chars:sen.chars, L:sp.L, x0:sp.x0, y:sp.y, t:0, col:who.isPlayer ? '#7cc4ff' : '#ff6a6a', col2:who2 ? (who2.isPlayer ? '#7cc4ff' : '#ff6a6a') : null });
+}
+function addBlade(idx, att, def) {
+  const sp = sentPos.get(slots[idx].id);
+  const y0 = sp ? sp.y + 5 : 60;
+  blades.push({ x0:W / 2, y0, x1:def.fig.x, y1:GROUND - 22, t:0, dur:11, col:att.isPlayer ? '#9fd8ff' : '#ff8a8a' });
+}
+
+// ---------------------------------------------------------------- CPU
+function cpuChoose(D) {
+  const lv = D.cpu, P = pl;
+  const pk = P.state === 'type' && P.sel >= 0 ? slots[P.sel].kind : null, pprog = P.main.prog;
+  let c = rndi(0, 2);
+  if (lv.smart && Math.random() < lv.smart) {
+    if (pk === 'long' && pprog < 0.5) c = 0;              // 긴 문장 초반 → 짧은 문장으로 끊기
+    else if (pk === 'long') c = 1;                        // 기세가 붙었으면 중간 문장으로 끊기
+    else if (pk === 'short') c = lv.lv >= 7 ? 2 : rndi(1, 2);
+    else c = lv.lv >= 7 ? (Math.random() < 0.6 ? 2 : 1) : rndi(0, 2);
+  }
+  if (c === P.sel && Math.random() < 0.75) c = (c + rndi(1, 2)) % 3;
+  D.sel = c; D.sid = slots[c].id; D.main = emptyTy();
+  D.ct = { ck:[], timer:rndi(6, 14), fix:0 };
+}
+function cpuStep(D, ty, sen, isCounter) {
+  if (--ty.timer > 0) return;
+  const lv = D.cpu;
+  ty.timer = Math.max(2, Math.round(3600 / lv.cpm * rnd(0.6, 1.4)));
+  if (ty.fix > 0) { ty.ck.pop(); ty.fix--; }
+  else {
+    const ok = Math.random() > lv.err;
+    ty.ck.push(ok);
+    if (!ok && Math.random() < lv.fix) { ty.fix = 1; ty.timer += rndi(6, 14); }
+  }
+  const r = cpuEval(sen, ty.ck);
+  applyTyping(D, r, sen, isCounter ? D.ctr : D.main);
+  if (r.done && ty.fix === 0) { if (isCounter) counterDone(D); else finishSentence(D); }
+}
+function cpuUpdate(D) {
+  if (D.state === 'type') {
+    if (D.sel < 0) { if (--D.think <= 0) cpuChoose(D); return; }
+    if (slots[D.sel].id !== D.sid) { loseSlot(D); return; }
+    cpuStep(D, D.ct, slots[D.sel], false);
+  } else if (D.state === 'counter' && ex && ex.stage === 'counter') cpuStep(D, D.cc, ex.csen, true);
+}
+
+// ---------------------------------------------------------------- 흐름
+function startMatch() { round = 1; wins = [0, 0]; pl = makeDuelist(true, null); cp = makeDuelist(false, opp); recent = []; startRound(); }
+function startRound() {
+  for (const D of [pl, cp]) Object.assign(D, { hp:100, ki:100, kiCd:0, state:'type', sel:-1, main:emptyTy(), ctr:emptyTy(), saved:'', combo:0, needBreath:false, ct:null, cc:null });
+  pl.fig = new Fig(118, 1, PLAYER_PAL); cp.fig = new Fig(266, -1, opp.pal);
+  cp.think = rndi(...opp.think) + 20;
+  fillSlots();
+  ex = null; pending = null; events = []; parts = []; popups = []; tparts = []; cfx = []; shatters = []; blades = [];
+  phase = 'intro'; phaseT = 0; timer = ROUND_TIME * 60; roundWinner = -1;
+  inp.disabled = false; setInput(''); lastValue = '';
+}
+function koRound(winner) {
+  const loser = other(winner);
+  roundWinner = winner === pl ? 0 : 1; wins[roundWinner]++;
+  phase = 'ko'; phaseT = 0; ex = null; pending = null; events = [];
+  loser.fig.set('dead'); loser.fig.kb = 3;
+  winner.fig.tx = winner.fig.home;
+  for (const D of [pl, cp]) D.state = 'ko';
+  inp.disabled = false; setInput(''); lastValue = '';
+  hitstop = 20; slowmo = 60; shake = 6; flashScreen = 10; SFX.crit(); setTimeout(SFX.gong, 350);
+  log(`${winner.name} 라운드 승리 (일격필살)`);
+}
+function timeUp() {
+  roundWinner = pl.hp === cp.hp ? -1 : pl.hp > cp.hp ? 0 : 1;
+  if (roundWinner >= 0) wins[roundWinner]++;
+  phase = 'ko'; phaseT = 0; ex = null; pending = null; events = [];
+  for (const D of [pl, cp]) { D.state = 'ko'; D.fig.tx = D.fig.home; D.fig.set('idle'); }
+  inp.disabled = false; setInput(''); lastValue = '';
+  SFX.gong();
+  log(`시간 종료 (${pl.hp}:${cp.hp})`);
+}
+
+function update() {
+  frame++;
+  for (const p of petals) { p.x += p.vx + Math.sin(frame * 0.02 + p.ph) * 0.2; p.y += p.vy; if (p.y > H) { p.y = -2; p.x = rnd(0, W + 40); } if (p.x < -4) p.x = W + 2; }
+  if (scene !== 'fight') { stepFx(); return; }
+  if (hitstop > 0) { hitstop--; return; }
+  if (slowmo > 0) { slowmo--; if (slowmo % 3) { stepFx(); return; } }
+  phaseT++;
+  for (const D of [pl, cp]) D.fig.update();
+  if (phase === 'intro') {
+    if (phaseT === 1) SFX.select();
+    if (phaseT > 100) { phase = 'fight'; phaseT = 0; SFX.go(); setInput(''); lastValue = ''; }
+  } else if (phase === 'fight') {
+    timer--;
+    for (const D of [pl, cp]) {
+      D.stats.frames++;
+      if (D.kiCd > 0) D.kiCd--; else D.ki = Math.min(100, D.ki + 0.45);
+      if (D.needBreath && D.state === 'type') startBreath(D);
+      else if (D.needBreath && D.state !== 'breath') D.needBreath = false;
+      if (D.state === 'breath' && --D.breathT <= 0) endBreath(D);
+    }
+    cpuUpdate(cp);
+    if (pending && ++pending.t > CLASH_F) { const p = pending; pending = null; launch(p.who, other(p.who), p.idx, p.acc); }
+    if (ex) {
+      ex.t++;
+      if (ex.stage === 'defend') {
+        if (!ex.def.isPlayer && ex.t >= ex.cpuAt) defenseResult(!ex.cpuOk ? 'fail' : ex.t <= PARRY_F ? 'parry' : 'block');
+        else if (ex && ex.t > BLOCK_F) defenseResult('fail');
+      } else if (ex.stage === 'counter' && ex.t > COUNTER_F) { popup('되치기 놓침', ex.def.fig.x, GROUND - 56, '#c8c8c8', 8); log('되치기 시간 초과'); endExchange(); }
+    }
+    const evs = events; events = [];
+    for (const e of evs) { if (--e.t <= 0) e.fn(); else events.push(e); }
+    if (phase === 'fight' && timer <= 0) timeUp();
+  } else if (phase === 'ko') {
+    if (phaseT > 170) {
+      if (wins[0] >= 2 || wins[1] >= 2 || round >= 5) { scene = 'result'; menuIdx = 0; log('경기 종료'); }
+      else { round++; startRound(); }
+    }
+  }
+  if (imeWarn > 0) imeWarn--;
+  stepFx();
+}
+function stepFx() {
+  for (const p of parts) { p.x += p.vx; p.y += p.vy; p.vy += p.g; p.life--; }
+  parts = parts.filter(p => p.life > 0);
+  for (const p of tparts) { p.x += p.vx; p.y += p.vy; p.vy += 0.06; p.life--; }
+  tparts = tparts.filter(p => p.life > 0);
+  for (const p of popups) { p.y -= 0.3; p.life--; }
+  popups = popups.filter(p => p.life > 0);
+  for (const f of cfx) f.t++;
+  cfx = cfx.filter(f => f.t < 24);
+  for (const s of shatters) s.t++;
+  shatters = shatters.filter(s => s.t < 30);
+  for (const b of blades) { b.t++; if (b.t === b.dur) { spark(b.x1, b.y1, b.col, 8, 2); } }
+  blades = blades.filter(b => b.t < b.dur + 4);
+  if (shake > 0) shake *= 0.85; if (shake < 0.3) shake = 0;
+  if (flashScreen > 0) flashScreen--;
+}
+
+// ---------------------------------------------------------------- 키보드·마우스
+const MENUS = { title:2, select:3 };
+window.addEventListener('keydown', e => {
+  audio();
+  const k = e.key;
+  if (['Tab','ArrowUp','ArrowDown','ArrowLeft','ArrowRight','Home','End','PageUp','PageDown'].includes(k)) e.preventDefault();
+  if (scene === 'fight') {
+    if (k === 'Enter') e.preventDefault();
+    if (k === 'Escape') { scene = 'select'; menuIdx = oppIdx; setInput(''); return; }
+    if (phase === 'fight' && pl.state === 'type' && pl.sel < 0 && !inp.value) {
+      if (k === 'Tab') { pl.hl = (pl.hl + (e.shiftKey ? 2 : 1)) % 3; SFX.select(); }
+      if (k === 'ArrowDown') { pl.hl = (pl.hl + 1) % 3; SFX.select(); }
+      if (k === 'ArrowUp') { pl.hl = (pl.hl + 2) % 3; SFX.select(); }
+    }
+    return;
+  }
+  if (e.isComposing) return;
+  const n = MENUS[scene];
+  if (n) {
+    if (k === 'ArrowUp') { menuIdx = (menuIdx + n - 1) % n; SFX.select(); }
+    if (k === 'ArrowDown' || k === 'Tab') { menuIdx = (menuIdx + 1) % n; SFX.select(); }
+    if (/^[1-9]$/.test(k) && +k <= n) { menuIdx = +k - 1; menuOk(); }
+  }
+  if (k === 'Enter') { e.preventDefault(); menuOk(); }
+  if (k === 'Escape') menuBack();
+  if (inp.value) setInput('');
+});
+function menuOk() {
+  SFX.go();
+  if (scene === 'title') { lang = menuIdx === 0 ? 'ko' : 'en'; scene = 'select'; menuIdx = oppIdx; }
+  else if (scene === 'select') { oppIdx = menuIdx; opp = OPPONENTS[oppIdx]; scene = 'card'; }
+  else if (scene === 'card') { scene = 'fight'; startMatch(); }
+  else if (scene === 'result') { scene = 'select'; menuIdx = oppIdx; }
+}
+function menuBack() {
+  if (scene === 'select') { scene = 'title'; menuIdx = lang === 'ko' ? 0 : 1; }
+  else if (scene === 'card') { scene = 'select'; menuIdx = oppIdx; }
+  else if (scene === 'result') { scene = 'title'; menuIdx = lang === 'ko' ? 0 : 1; }
+}
+document.addEventListener('mousedown', e => {
+  e.preventDefault(); audio(); inp.focus();
+  const r = cv.getBoundingClientRect();
+  const x = (e.clientX - r.left) / r.width * W, y = (e.clientY - r.top) / r.height * H;
+  if (scene === 'title') { const i = Math.floor((y - 104) / 18); if (i >= 0 && i < 2) { menuIdx = i; menuOk(); } }
+  else if (scene === 'select') { const i = Math.floor((y - 56) / 36); if (i >= 0 && i < 3 && x > 40 && x < W - 40) { menuIdx = i; menuOk(); } }
+  else if (scene === 'card' || scene === 'result') menuOk();
+});
+
+// ---------------------------------------------------------------- 그리기: 문장
+const layCache = new Map();
+function layout(sen, base, maxW = 352) {
+  const key = sen.id + '|' + base + '|' + S + '|' + maxW;
+  let L = layCache.get(key); if (L) return L;
+  ctx.font = `bold ${Math.round(base * S)}px ${FONT}`;
+  let ws = sen.chars.map(c => ctx.measureText(c).width / S);
+  let gap = base * (/[가-힣]/.test(sen.text) ? 0.08 : 0.012), width = ws.reduce((a, b) => a + b, 0) + gap * (ws.length - 1), size = base;
+  if (width > maxW) { const k = maxW / width; size = base * k; ws = ws.map(w => w * k); gap *= k; }
+  const xs = []; let x = 0;
+  for (let i = 0; i < ws.length; i++) { xs.push(x); x += ws[i] + gap; }
+  L = { size, xs, ws, width:x - gap };
+  if (layCache.size > 400) layCache.clear();
+  layCache.set(key, L);
+  return L;
+}
+function sline(x0, y0, x1, y1, col, w, glow = 0) {
+  ctx.strokeStyle = col; ctx.lineWidth = Math.max(1, w * S); ctx.lineCap = 'round';
+  if (glow) { ctx.shadowColor = col; ctx.shadowBlur = glow * S; }
+  ctx.beginPath(); ctx.moveTo(x0 * S, y0 * S); ctx.lineTo(x1 * S, y1 * S); ctx.stroke();
+  ctx.shadowBlur = 0;
+}
+function crack(cx, y, size, seed, col, w, glow = 0) {
+  let s = seed * 9301 + 49297; const R = () => ((s = (s * 9301 + 49297) % 233280) / 233280);
+  const pts = []; const steps = 4;
+  for (let i = 0; i <= steps; i++) pts.push([cx + (R() - 0.5) * size * 0.7, y - 0.5 + (size + 1) * i / steps]);
+  ctx.strokeStyle = col; ctx.lineWidth = Math.max(1, w * S);
+  if (glow) { ctx.shadowColor = col; ctx.shadowBlur = glow * S; }
+  ctx.beginPath(); ctx.moveTo(pts[0][0] * S, pts[0][1] * S);
+  for (const p of pts) ctx.lineTo(p[0] * S, p[1] * S);
+  const b = pts[2]; ctx.moveTo(b[0] * S, b[1] * S); ctx.lineTo((b[0] + size * 0.35 * (R() > 0.5 ? 1 : -1)) * S, (b[1] + size * 0.2) * S);
+  ctx.stroke(); ctx.shadowBlur = 0;
+}
+// 문장 한 줄 그리기: 글자마다 상태 색 + 칼자국/금 + 애니메이션 이펙트
+function drawSentence(sen, cx, y, base, o = {}) {
+  const L = layout(sen, base, o.maxW || 352), size = L.size, x0 = cx - L.width / 2;
+  sentPos.set(sen.id, { x0, y, L });
+  const fs = Math.max(1, Math.round(size * S));
+  const fxs = cfx.filter(f => f.sid === sen.id);
+  const born = clamp((frame - (sen.born || 0)) / 12, 0, 1);
+  const alpha = (o.alpha == null ? 1 : o.alpha) * born;
+  ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  const n = sen.chars.length;
+  for (let ci = 0; ci < n; ci++) {
+    const ch = sen.chars[ci], ccx = x0 + L.xs[ci] + L.ws[ci] / 2;
+    const sp = o.stP ? o.stP[ci] : 0, sc = o.stC ? o.stC[ci] : 0;
+    let col = o.base || '#bdb6a2';
+    if (o.stP) { if (sp === 2) col = '#ffffff'; else if (sp === 3) col = '#ff5e57'; else if (sp === 1) col = '#bfe0ff'; }
+    let scale = 1, ox = 0, oy = 0, fl = 0;
+    for (const f of fxs) {
+      if (f.ci !== ci) continue;
+      if (f.type === 'hit') { if (f.t < 7) scale = Math.max(scale, 1 + (f.who.isPlayer ? 0.42 : 0.25) * (1 - f.t / 7)); fl = Math.max(fl, 1 - f.t / 9); }
+      else { const k = Math.max(0, 1 - f.t / 18); ox += rnd(-1.3, 1.3) * k; oy += rnd(-0.9, 0.9) * k; }
+    }
+    if (ch === ' ') {
+      if (sp === 3) { ctx.globalAlpha = alpha; sline(ccx - L.ws[ci] * 0.4, y + size, ccx + L.ws[ci] * 0.4, y + size, '#ff5e57', 0.6); ctx.globalAlpha = 1; }
+      continue;
+    }
+    ctx.save();
+    ctx.globalAlpha = alpha;
+    ctx.translate((ccx + ox) * S, (y + oy + size / 2) * S); ctx.scale(scale * (0.6 + 0.4 * born), scale * (0.6 + 0.4 * born));
+    ctx.font = `bold ${fs}px ${FONT}`;
+    ctx.fillStyle = '#000'; ctx.fillText(ch, 0.7 * S, 0.7 * S);
+    ctx.fillStyle = col; ctx.fillText(ch, 0, 0);
+    if (fl > 0) { ctx.globalAlpha = alpha * fl; ctx.fillStyle = '#ffffff'; ctx.shadowColor = '#ffffff'; ctx.shadowBlur = 6 * S; ctx.fillText(ch, 0, 0); ctx.shadowBlur = 0; }
+    ctx.restore();
+    // 남는 칼자국: 플레이어 '\' 파랑, CPU '/' 빨강 → 같은 문장이면 X로 겹친다
+    const hw = Math.max(L.ws[ci] * 0.55, size * 0.3), top = y - 0.5, bot = y + size + 0.5;
+    ctx.globalAlpha = alpha;
+    if (sp === 2) sline(ccx - hw, top, ccx + hw, bot, 'rgba(95,180,255,0.55)', 0.45);
+    if (sc === 2) sline(ccx + hw, top, ccx - hw, bot, 'rgba(255,80,80,0.6)', 0.45);
+    if (sp === 3) crack(ccx, y, size, ci + 1, 'rgba(255,40,30,0.85)', 0.4);
+    if (sc === 3) crack(ccx, y, size, ci + 13, 'rgba(150,20,20,0.75)', 0.35);
+    ctx.globalAlpha = 1;
+  }
+  // 애니메이션 칼자국·금
+  for (const f of fxs) {
+    if (f.ci >= n) continue;
+    const ccx = x0 + L.xs[f.ci] + L.ws[f.ci] / 2, hw = Math.max(L.ws[f.ci] * 0.75, size * 0.4);
+    if (f.type === 'hit' && f.t < 14) {
+      const pl_ = f.who.isPlayer, dir = pl_ ? 1 : -1, k = Math.min(1, (f.t + 1) / 3), a = 1 - Math.max(0, (f.t - 3) / 11);
+      const w = 0.5 + Math.min(1.8, f.combo * 0.09), col = pl_ ? '#8fd0ff' : '#ff6060';
+      const xa = ccx - hw * dir, ya = y - 1.5, xb = ccx + hw * dir, yb = y + size + 1.5;
+      ctx.globalAlpha = a;
+      sline(xa, ya, xa + (xb - xa) * k, ya + (yb - ya) * k, col, w, 4 + Math.min(8, f.combo * 0.4));
+      sline(xa, ya, xa + (xb - xa) * k, ya + (yb - ya) * k, '#ffffff', w * 0.4);
+      ctx.globalAlpha = 1;
+    } else if (f.type === 'crack' && f.t < 18) {
+      ctx.globalAlpha = 1 - f.t / 18;
+      crack(ccx, y, size, f.ci + 1 + (f.who.isPlayer ? 0 : 12), '#ff2a1a', 0.7, 5);
+      ctx.globalAlpha = 1;
+    }
+  }
+  // 커서: 나=파란 밑줄, 상대=빨간 ▲
+  if (o.curP != null && o.curP < n && frame % 40 < 28) {
+    const cx2 = x0 + L.xs[o.curP];
+    ctx.fillStyle = '#7cc4ff'; ctx.fillRect(cx2 * S, (y + size + 1.2) * S, Math.max(2, L.ws[o.curP] * S), Math.max(1, 0.8 * S));
+  }
+  if (o.curC != null && o.curC < n) {
+    const cx2 = x0 + L.xs[o.curC] + L.ws[o.curC] / 2, ty = y - 2.6;
+    ctx.fillStyle = '#ff5a5a'; ctx.beginPath();
+    ctx.moveTo((cx2 - 1.6) * S, (ty - 1.6) * S); ctx.lineTo((cx2 + 1.6) * S, (ty - 1.6) * S); ctx.lineTo(cx2 * S, ty * S); ctx.fill();
+  }
+  return { x0, L };
+}
+function drawShatter(s) {
+  const k = s.t / 30, a = 1 - k, size = s.L.size, ym = s.y + size / 2, xA = s.x0 - 12, xB = s.x0 + s.L.width + 12;
+  ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  ctx.font = `bold ${Math.round(size * S)}px ${FONT}`;
+  for (const half of [-1, 1]) {
+    ctx.save();
+    const dx = half * k * 16, dy = half * k * 9 + (half > 0 ? k * k * 12 : 0);
+    ctx.translate(dx * S, dy * S);
+    ctx.beginPath();
+    ctx.moveTo(xA * S, (ym + size) * S); ctx.lineTo(xB * S, (ym - size) * S);
+    ctx.lineTo(xB * S, (ym + half * 40) * S); ctx.lineTo(xA * S, (ym + half * 40) * S); ctx.closePath();
+    ctx.clip();
+    ctx.globalAlpha = a; ctx.fillStyle = half < 0 ? '#ffffff' : '#e6eef8';
+    s.chars.forEach((ch, i) => ctx.fillText(ch, (s.x0 + s.L.xs[i] + s.L.ws[i] / 2) * S, ym * S));
+    ctx.restore();
+  }
+  if (s.t < 9) {
+    ctx.globalAlpha = 1 - s.t / 9;
+    sline(xA - 6, ym + size * 1.1, xB + 6, ym - size * 1.1, s.col, 2.2 - s.t * 0.2, 10);
+    sline(xA - 6, ym + size * 1.1, xB + 6, ym - size * 1.1, '#ffffff', 0.8);
+    if (s.col2) sline(xA - 6, ym - size * 1.1, xB + 6, ym + size * 1.1, s.col2, 2.2 - s.t * 0.2, 10);
+    ctx.globalAlpha = 1;
+  }
+}
+function drawBlades() {
+  for (const b of blades) {
+    const k = Math.min(1, b.t / b.dur), x = b.x0 + (b.x1 - b.x0) * k, y = b.y0 + (b.y1 - b.y0) * k;
+    const kb = Math.max(0, k - 0.25), xb = b.x0 + (b.x1 - b.x0) * kb, yb = b.y0 + (b.y1 - b.y0) * kb;
+    ctx.globalAlpha = b.t > b.dur ? 1 - (b.t - b.dur) / 4 : 1;
+    sline(xb, yb, x, y, b.col, 1.6, 10); sline(xb, yb, x, y, '#ffffff', 0.6);
+    ctx.globalAlpha = 1;
+  }
+}
+function panel(x, y, w, h, fill, stroke) {
+  ctx.fillStyle = fill; ctx.fillRect(x * S, y * S, w * S, h * S);
+  if (stroke) { ctx.strokeStyle = stroke; ctx.lineWidth = Math.max(1, 0.6 * S); ctx.strokeRect(x * S, y * S, w * S, h * S); }
+}
+function drawRows() {
+  const hideText = phase === 'intro';
+  for (let i = 0; i < 3; i++) {
+    const sen = slots[i], Y = ROW_Y0 + i * ROW_H;
+    const mine = pl.sel === i && pl.state === 'type', theirs = cp.sel === i && (cp.state === 'type' || cp.state === 'breath');
+    const hl = pl.state === 'type' && pl.sel < 0 && pl.hl === i && phase === 'fight';
+    panel(8, Y - 1, W - 16, ROW_H - 2, mine ? 'rgba(20,40,80,0.62)' : 'rgba(5,6,14,0.58)', mine ? '#5fa8ff' : hl ? 'rgba(120,180,255,0.55)' : 'rgba(255,255,255,0.08)');
+    text(`${KIND_NAME[sen.kind]} · ${POWER[sen.kind]}`, 12, Y + 0.5, 5, KIND_COL[sen.kind]);
+    if (hl) text('▶ Tab', 12, Y + 21, 4.5, '#8fbfff');
+    if (mine) text('▶ 나', 64, Y + 0.5, 5, '#8fd0ff');
+    if (theirs) text(`${cp.name} ◀`, W - 12, Y + 0.5, 5, '#ff8a8a', 'right');
+    const momP = mine && sen.kind === 'long' && pl.main.prog >= 0.5, momC = theirs && sen.kind === 'long' && cp.main.prog >= 0.5;
+    if (momP || momC) text('기세', W / 2, Y + 0.5, 5, frame % 20 < 12 ? '#ffd84a' : '#fff1a8', 'center');
+    if (hideText) { text('· · ·', W / 2, Y + 10, 8, '#6a6658', 'center'); continue; }
+    drawSentence(sen, W / 2, Y + 8.5, 9, {
+      stP: mine ? pl.main.st : null, stC: theirs ? cp.main.st : null,
+      curP: mine ? pl.main.cursor : null, curC: theirs ? cp.main.cursor : null,
+      alpha: (pl.state === 'defend' || pl.state === 'counter') ? 0.35 : 1,
+    });
+    if (mine && inp.value) text(inp.value, W / 2, Y + 21, 4.8, '#9fc8f0', 'center');
+    else if (!mine && pl.state === 'type' && pl.sel < 0) text(`첫 글자 ${firstKey(sen.text)}`, W - 12, Y + 21, 4.3, '#77735f', 'right');
+  }
+}
+// 방어·되치기 화면
+function drawExchange() {
+  if (!ex) return;
+  if (ex.def === pl) {
+    if (ex.stage === 'defend') {
+      panel(60, 34, W - 120, 74, 'rgba(40,6,6,0.82)', '#ff6a5a');
+      text(`${cp.name}의 ${KIND_NAME[ex.kind]} 공격! (${POWER[ex.kind]})`, W / 2, 38, 6, '#ffb0a0', 'center');
+      drawSentence(ex.wsen, W / 2, 50, 20, { stP:ex.dst, curP:ex.dst ? evaluateCursor(ex.dst) : 0, base:'#ffe9d0' });
+      const bx = 92, bw = W - 184, by = 82, k = clamp(ex.t / BLOCK_F, 0, 1);
+      panel(bx, by, bw, 5, '#1b1b24');
+      panel(bx, by, bw * PARRY_F / BLOCK_F, 5, 'rgba(255,216,74,0.35)');
+      panel(bx + bw * k, by, bw * (1 - k), 5, ex.t <= PARRY_F ? '#ffd84a' : '#5dade2');
+      text(ex.t <= PARRY_F ? '지금 치면 받아넘기기!' : '막기 (피해 25%)', W / 2, by + 8, 6, ex.t <= PARRY_F ? '#ffe066' : '#9fe8ff', 'center');
+    } else {
+      panel(50, 34, W - 100, 74, 'rgba(50,40,6,0.85)', '#ffd84a');
+      text('되치기! 성공하면 피해 2배', W / 2, 38, 6.5, '#ffe066', 'center');
+      drawSentence(ex.csen, W / 2, 52, 16, { stP:pl.ctr.st, curP:pl.ctr.st ? pl.ctr.cursor : 0, base:'#ffe08a' });
+      if (inp.value) text(inp.value, W / 2, 73, 6, '#ffeeb0', 'center');
+      const k = clamp(ex.t / COUNTER_F, 0, 1);
+      panel(92, 88, W - 184, 4, '#1b1b24'); panel(92, 88, (W - 184) * (1 - k), 4, '#ffd84a');
+    }
+  } else {
+    const fx = cp.fig.x;
+    if (ex.stage === 'defend') {
+      const k = ex.cpuOk ? clamp(ex.t / ex.cpuAt, 0, 1) : clamp(ex.t / 70, 0, 0.7);
+      const n = ex.wsen.chars.length, done = Math.floor(k * n + 0.001);
+      const st = ex.wsen.chars.map((_, i) => i < done ? 2 : 0);
+      if (!ex.cpuOk && done > 0) st[done - 1] = 3;
+      panel(fx - 34, 128, 68, 20, 'rgba(40,6,6,0.7)');
+      drawSentence(ex.wsen, fx, 131, 9, { stP:st, base:'#ffd0c0', maxW:64 });
+      const kk = clamp(ex.t / BLOCK_F, 0, 1);
+      panel(fx - 30, 144, 60 * (1 - kk), 2, ex.t <= PARRY_F ? '#ffd84a' : '#5dade2');
+    } else {
+      panel(fx - 60, 126, 120, 22, 'rgba(50,40,6,0.75)');
+      drawSentence(ex.csen, fx, 130, 9, { stP:cp.ctr.st, base:'#ffe08a', maxW:112 });
+      text('되치기!', fx, 142, 5, '#ffe066', 'center');
+    }
+  }
+}
+function evaluateCursor(st) { const i = st.findIndex(x => x < 2); return i < 0 ? st.length : i; }
+
+// ---------------------------------------------------------------- 그리기: 전체
+function drawPetals(col) { for (const p of petals) { g.fillStyle = col; g.fillRect(Math.round(p.x), Math.round(p.y), 2, 1); } }
+function bar(x, y, w, h, v, col, back = '#1b1b24', rtl = false) {
+  px(x - 1, y - 1, w + 2, h + 2, '#000'); px(x, y, w, h, back);
+  const ww = Math.round(w * clamp(v, 0, 1));
+  px(rtl ? x + w - ww : x, y, ww, h, col);
+  px(rtl ? x + w - ww : x, y, ww, 1, 'rgba(255,255,255,0.35)');
+}
+function render() {
+  const sky = scene === 'fight' || scene === 'card' || scene === 'result' ? opp.sky : scene === 'select' ? OPPONENTS[menuIdx].sky : 6;
+  g.drawImage(makeBg(sky), 0, 0);
+  if (scene === 'fight' || scene === 'result') {
+    for (const f of [pl.fig, cp.fig].sort((a, b) => (a.state === 'dead') - (b.state === 'dead'))) drawFighter(f);
+    for (const p of parts) px(p.x, p.y, p.life > 14 ? 2 : 1, p.life > 14 ? 2 : 1, p.col);
+  }
+  if (scene === 'card') { const f = new Fig(W / 2, -1, opp.pal); drawFighter(f); }
+  drawPetals(opp.sky === 5 ? '#ff8a8a' : '#f6c6d6');
+  if (flashScreen > 0) { g.fillStyle = `rgba(255,250,220,${flashScreen / 14})`; g.fillRect(0, 0, W, H); }
+  if (scene !== 'fight') { g.fillStyle = 'rgba(5,5,12,0.55)'; g.fillRect(0, 0, W, H); }
+  if (scene === 'fight') drawHudBars();
+
+  const sx = shake ? rnd(-shake, shake) : 0, sy = shake ? rnd(-shake, shake) : 0;
+  ctx.fillStyle = '#000'; ctx.fillRect(0, 0, cv.width, cv.height);
+  ctx.drawImage(buf, 0, 0, W, H, Math.round(sx * S), Math.round(sy * S), cv.width, cv.height);
+
+  ctx.save(); ctx.translate(Math.round(sx * S * 0.6), Math.round(sy * S * 0.6));
+  if (scene === 'title') drawTitle();
+  else if (scene === 'select') drawSelect();
+  else if (scene === 'card') drawCard();
+  else if (scene === 'fight') drawFight();
+  else if (scene === 'result') drawResult();
+  ctx.restore();
+}
+function drawHudBars() {
+  bar(10, 8, 150, 7, pl.hp / 100, pl.hp > 30 ? '#e74c3c' : '#ff2d2d');
+  bar(W - 160, 8, 150, 7, cp.hp / 100, cp.hp > 30 ? '#e74c3c' : '#ff2d2d', '#1b1b24', true);
+  bar(10, 18, 100, 3, pl.ki / 100, pl.ki < 25 ? '#e67e22' : '#5dade2');
+  bar(W - 110, 18, 100, 3, cp.ki / 100, cp.ki < 25 ? '#e67e22' : '#5dade2', '#1b1b24', true);
+  for (let i = 0; i < 2; i++) {
+    px(166 + i * 7, 10, 5, 5, wins[0] > i ? '#ffd84a' : '#333');
+    px(W - 171 - i * 7, 10, 5, 5, wins[1] > i ? '#ffd84a' : '#333');
+  }
+}
+function drawFight() {
+  text('나그네', 112, 16.5, 5.5, '#cfe4ff');
+  text('기력', 10, 22.5, 4.5, '#7f9ab0');
+  text(opp.name, W - 112, 16.5, 5.5, '#ffd0d0', 'right');
+  text(String(Math.max(0, Math.ceil(timer / 60))), W / 2, 4, 12, '#ffe9b0', 'center');
+  drawRows();
+  for (const s of shatters) drawShatter(s);
+  drawExchange();
+  drawBlades();
+  for (const p of tparts) { ctx.globalAlpha = Math.min(1, p.life / 8); ctx.fillStyle = p.col; ctx.fillRect(p.x * S, p.y * S, Math.max(1, p.sz * S), Math.max(1, p.sz * S)); }
+  ctx.globalAlpha = 1;
+  for (const p of popups) { ctx.globalAlpha = Math.min(1, p.life / 20); text(p.str, p.x, p.y, p.size, p.col, 'center'); ctx.globalAlpha = 1; }
+  if (pl.combo >= 5 && phase === 'fight') text(`${pl.combo} 연타`, 112, 24, 5.5, pl.combo >= 10 ? '#ffd84a' : '#9fd8ff');
+  if (pl.state === 'breath') text('호흡 흐트러짐… 잠시 입력 불가', W / 2, 128, 7, '#e6a35c', 'center');
+  if (imeWarn > 0) text(lang === 'en' ? '한/영 키를 눌러 영문 입력으로 바꾸세요' : '한/영 키를 눌러 한글 입력으로 바꾸세요', W / 2, 128, 7, '#ff9f43', 'center');
+  if (phase === 'intro') {
+    const label = phaseT < 60 ? `제 ${round} 합` : '승부!';
+    text(label, W / 2, 128, phaseT < 60 ? 16 : 22, phaseT < 60 ? '#e8e2d0' : '#ff5e57', 'center');
+  }
+  if (phase === 'ko') {
+    const dead = pl.hp <= 0 || cp.hp <= 0;
+    text(dead ? '일 격 필 살' : '시간 종료', W / 2, 120, 18, '#ff5e57', 'center');
+    if (phaseT > 50) text(roundWinner < 0 ? '무승부' : roundWinner === 0 ? '승리' : '패배', W / 2, 142, 11, '#e8e2d0', 'center');
+  }
+  ctx.fillStyle = 'rgba(0,0,0,0.5)'; ctx.fillRect(0, (H - 12) * S, cv.width, 12 * S);
+  text('치기 시작하면 첫 글자가 맞는 문장이 선택 · Tab/↑↓ 고르기 · Backspace 고치기 · Esc 나가기', W / 2, H - 9, 5, '#a8a290', 'center', null);
+}
+function drawTitle() {
+  text('打 字 劍 客', W / 2, 26, 10, '#c9b98a', 'center');
+  text('타자 검객 대전', W / 2, 40, 28, '#f4efd8', 'center');
+  text('먼저, 그리고 정확하게 쳐서 벤다', W / 2, 78, 8, '#c9b98a', 'center');
+  ['한글로 겨루기', 'English 로 겨루기'].forEach((m, i) => {
+    const sel = i === menuIdx;
+    text((sel ? '▶ ' : '   ') + m, W / 2 - 52, 106 + i * 18, 10, sel ? '#ffd84a' : '#a8a290');
+  });
+  text('↑↓ 선택 · Enter 확인 (또는 1 / 2)', W / 2, H - 30, 6.5, '#7f7a6a', 'center');
+  text('PC 키보드 전용 · 한/영 입력 상태를 맞춰 주세요', W / 2, H - 18, 6, '#6f6a5a', 'center');
+}
+function drawSelect() {
+  text(`상대 고르기 · ${lang === 'ko' ? '한글' : 'English'}`, W / 2, 20, 11, '#f4efd8', 'center');
+  OPPONENTS.forEach((o, i) => {
+    const sel = i === menuIdx, y = 56 + i * 36;
+    panel(40, y - 4, W - 80, 32, sel ? 'rgba(60,50,20,0.7)' : 'rgba(10,10,20,0.6)', sel ? '#ffd84a' : 'rgba(255,255,255,0.1)');
+    text(`${i + 1}. ${o.name}`, 52, y, 11, sel ? '#ffd84a' : '#e8e2d0');
+    text(`${o.lv}단계 · ${o.title}`, 140, y + 1, 7, '#c9b98a');
+    text(`분당 ${o.cpm}타 · 오타 ${o.err >= 0.08 ? '많음' : o.err >= 0.04 ? '보통' : '적음'} · 받아넘기기 ${o.parry >= 0.4 ? '자주' : o.parry >= 0.15 ? '가끔' : '거의 못함'}`, 140, y + 13, 6, '#a8a290');
+  });
+  text('↑↓ 선택 · Enter 결정 · Esc 뒤로', W / 2, H - 18, 6.5, '#7f7a6a', 'center');
+}
+function drawCard() {
+  text(opp.title, W / 2, 28, 9, '#a8a290', 'center');
+  text(opp.name, W / 2, 42, 28, '#f4efd8', 'center');
+  text(`“${opp.quote}”`, W / 2, 84, 8, '#e8e2d0', 'center');
+  text(`${opp.lv}단계 · 분당 ${opp.cpm}타`, W / 2, 102, 8, '#ffd84a', 'center');
+  text('3판 2선승 · 먼저 끝낸 쪽이 공격 · 정확도가 곧 명중률', W / 2, 118, 6.5, '#c9b98a', 'center');
+  text('막기 단어가 뜨면 0.6초 안에 쳐서 받아넘기고 되치기!', W / 2, 129, 6.5, '#c9b98a', 'center');
+  text('Enter  결투 시작   ·   Esc 뒤로', W / 2, H - 14, 7, '#7f7a6a', 'center');
+}
+function drawResult() {
+  const won = wins[0] > wins[1], draw = wins[0] === wins[1];
+  text(draw ? '무 승 부' : won ? '승 리' : '패 배', W / 2, 26, 24, won ? '#ffd84a' : draw ? '#e8e2d0' : '#ff5e57', 'center');
+  text(`${wins[0]} : ${wins[1]}`, W / 2, 58, 10, '#e8e2d0', 'center');
+  text(won ? `${opp.name}: "……훌륭한 손끝이었다."` : `${opp.name}: "아직 멀었다."`, W / 2, 74, 7.5, '#e8e2d0', 'center');
+  const s = pl.stats, mins = Math.max(1, s.frames) / 3600;
+  const lines = [
+    `타수 분당 ${Math.round(s.keys / mins)}타 · 평균 정확도 ${s.sent ? Math.round(s.accSum / s.sent * 100) : 0}%`,
+    `최대 ${s.maxCombo}연타 · 받아넘기기 ${s.parry}회 · 명중 ${s.hits}회 · 오타 ${s.typos} · 고침 ${s.fixes}`,
+  ];
+  lines.forEach((l, i) => text(l, W / 2, 92 + i * 12, 7, '#c9b98a', 'center'));
+  text('Enter  상대 고르기   ·   Esc  처음으로', W / 2, H - 14, 7, '#a8a290', 'center');
+}
+
+// ---------------------------------------------------------------- 루프 (고정 60fps)
+resize();
+let last = performance.now(), acc = 0;
+function loop(now) {
+  acc += Math.min(100, now - last); last = now;
+  while (acc >= 1000 / 60) { update(); acc -= 1000 / 60; }
+  render();
+  requestAnimationFrame(loop);
+}
+requestAnimationFrame(loop);
+
+// 테스트용 훅
+window.__game = {
+  snap() {
+    const ty = D => D && { state:D.state, sel:D.sel, hl:D.hl, hp:D.hp, ki:Math.round(D.ki), acc:D.main.acc, prog:D.main.prog, combo:D.combo };
+    return { scene, lang, phase, round, wins:wins.slice(), menuIdx, timer:Math.ceil(timer / 60), value:inp.value,
+      slots:slots.map(s => ({ text:s.text, kind:s.kind, id:s.id })), pl:ty(pl), cp:ty(cp),
+      ex:ex && { stage:ex.stage, word:ex.word, def:ex.def === pl ? 'pl' : 'cp', counter:ex.csen ? ex.csen.text : null }, stats:pl && pl.stats };
+  },
+  log:eventLog, hangul:{ keysOf, keysOfStr, compose }, evaluate:(t, v) => evaluate(prep(t), v),
+};
+</script>
+</body>
+</html>
